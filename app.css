@@ -568,6 +568,7 @@ select, input { font: inherit; color: inherit; }
 }
 .p-row .rank.r1 { font-size: 15px; }
 .p-row .rank.r2, .p-row .rank.r3 { font-size: 14px; }
+.db-src-note { font-size: 10.5px; color: var(--dim); line-height: 1.55; padding: 7px 3px 0; }
 
 /* ---------- 확정 메달리스트 (v9) ---------- */
 .medal-sep { height: 1px; background: var(--line); margin: 12px 0 10px; }

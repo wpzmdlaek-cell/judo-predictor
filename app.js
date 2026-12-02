@@ -7,7 +7,8 @@
 const DATA = {
   meta: null,
   tournaments: [],
-  players: {},        // idx -> {n,t,b,div,lv,tg,det,w,l,rate,g,s,bz,tw,tl,wm}
+  players: {},        // idx -> {n,t,b,div,lv,tg,det,w,l,rate,g,s,bz,tw,tl,wm,lvst}
+  rankings: null,     // 스포츠다이어리 공식 입상 랭킹(data/rankings.json)
   tIndex: {},         // gid -> tournament
   brackets: {},       // gid -> matches json
   details: {},        // idx -> detail json (lazy)
@@ -73,14 +74,16 @@ async function getJSON(path) {
 }
 
 async function loadCore() {
-  const [meta, tours, players] = await Promise.all([
+  const [meta, tours, players, rankings] = await Promise.all([
     getJSON('data/meta.json'),
     getJSON('data/tournaments.json'),
     getJSON('data/players.json'),
+    getJSON('data/rankings.json').catch(() => null),   // 없으면 자체 집계 랭킹으로 대신한다
   ]);
   DATA.meta = meta;
   DATA.tournaments = tours;
   DATA.players = players;
+  DATA.rankings = rankings;
   DATA.tIndex = {};
   tours.forEach((t) => { DATA.tIndex[t.id] = t; });
   computeNameCounts();
@@ -614,7 +617,7 @@ function renderQuickRow() {
 
 function pickLabel(idx) {
   const p = pIdx(idx) || {};
-  const bits = [p.t || '', p.div || '', p.lv || ''].filter(Boolean);
+  const bits = [p.t || '', p.sdiv || p.div || '', p.slv || p.lv || ''].filter(Boolean);
   return bits.join(' · ');
 }
 
@@ -859,7 +862,7 @@ function renderPickerResults(q) {
     const p = DATA.players[idx];
     const b = el('button', 'pk',
       `<span class="nm">${esc(p.n)}</span>` +
-      `<span class="mt">${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</span>` +
+      `<span class="mt">${esc([p.t, p.sdiv || p.div, p.slv || p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</span>` +
       `<span class="rr">${p.w == null ? '기록없음' : `${p.w}승${p.l}`}</span>`);
     b.onclick = () => {
       const side = state.pickSide;
@@ -1504,6 +1507,30 @@ function eliteLevelList(code) {
 }
 
 
+/** lvst 키("종별코드|체급") 분해 — 예: '21001|-48kg' → ['21001', '-48kg'] */
+function splitLvKey(key) {
+  const s = String(key || '');
+  const i = s.indexOf('|');
+  return i < 0 ? ['', s] : [s.slice(0, i), s.slice(i + 1)];
+}
+/** 그 종별(코드)의 시즌 엘리트 기록이 있는가 — 종별은 절대 섞지 않는다 */
+function inDivision(p, code) {
+  if (!p || !p.lvst) return false;
+  return Object.keys(p.lvst).some((k) => splitLvKey(k)[0] === String(code));
+}
+/** 그 종별·체급의 시즌 기록 키 */
+const lvKeyOf = (code, lv) => `${code}|${lv}`;
+
+/** 스포츠다이어리 공식 입상 랭킹 — {season, rows} 또는 null.
+    전산망 종별(예: 21001 남자중학부) 안에서 이미 학교급이 갈려 있어 초등부가 섞이지 않는다. */
+function officialRanking(code, lv) {
+  const r = DATA.rankings;
+  const d = r && r.divisions && r.divisions[code];
+  const l = d && d.levels && d.levels[lv];
+  if (!l || !(l.rows || []).length) return null;
+  return { season: r.season, sdate: r.sdate, edate: r.edate, rows: l.rows };
+}
+
 /** 선택한 종별에 실제로 선수가 있는 체급 목록 (eliteOnly: 생활체육 전적만 있는 선수 제외,
     공인 정규 체급만) */
 function levelsOfDivision(code, eliteOnly) {
@@ -1511,20 +1538,33 @@ function levelsOfDivision(code, eliteOnly) {
   const allowed = eliteLevelList(code);
   Object.keys(DATA.players).forEach((i) => {
     const p = DATA.players[i];
-    if (!p || !p.n || !p.tg || p.tg !== code) return;
+    if (!p || !p.n) return;
     if (eliteOnly && !isElitePlayer(p)) return;
-    if (eliteOnly && p.lvst) {
-      // 시즌(2026) 엘리트 기록이 있는 체급마다 센다 — 한 선수가 여러 체급에 오를 수 있다
-      Object.keys(p.lvst).forEach((lv) => {
+    if (eliteOnly) {
+      // 시즌(2026) 엘리트 기록이 있는 '그 종별' 체급마다 센다 — 한 선수가 여러 체급에 오를 수 있다
+      Object.keys(p.lvst || {}).forEach((key) => {
+        const [c, lv] = splitLvKey(key);
+        if (c !== String(code)) return;
         if (allowed && !allowed.includes(lv)) return;
         cnt[lv] = (cnt[lv] || 0) + 1;
       });
       return;
     }
+    if (!p.tg || p.tg !== code) return;
     if (!p.lv) return;
     if (allowed && !allowed.includes(p.lv)) return;   // 비공인 체급(-52kg 남중 등) 제외
     cnt[p.lv] = (cnt[p.lv] || 0) + 1;
   });
+  // 공식 랭킹에만 있는 체급도 칩으로 보여 준다(우리 DB에 상세가 없는 선수만 있는 체급 포함)
+  if (eliteOnly) {
+    const off = DATA.rankings && DATA.rankings.divisions && DATA.rankings.divisions[code];
+    Object.keys((off && off.levels) || {}).forEach((lv) => {
+      const n = ((off.levels[lv] || {}).rows || []).length;
+      if (!n) return;
+      if (allowed && !allowed.includes(lv)) return;
+      cnt[lv] = n;                       // 체급 칩 숫자는 공식 랭킹 인원을 보여 준다
+    });
+  }
   return Object.keys(cnt)
     .sort((a, b) => levelOrder(a) - levelOrder(b) || a.localeCompare(b))
     .map((lv) => [lv, cnt[lv]]);
@@ -1544,10 +1584,16 @@ function isElitePlayer(p) {
 /** 공인 정규 체급 선수인가 — 생활체육·시·도 대회에서 생긴 비공인 체급(-52kg 남중 등)은 랭킹에서 빠진다 */
 function isOfficialLevelPlayer(p) {
   if (!p) return false;
-  const allowed = eliteLevelList(p.tg);
-  if (!allowed) return true;
-  if (p.lvst && Object.keys(p.lvst).length) return Object.keys(p.lvst).some((lv) => allowed.includes(lv));
-  return allowed.includes(p.lv);
+  const keys = p.lvst ? Object.keys(p.lvst) : [];
+  if (!keys.length) {
+    const allowed = eliteLevelList(p.tg);
+    return !allowed || allowed.includes(p.lv);
+  }
+  return keys.some((k) => {
+    const [c, lv] = splitLvKey(k);
+    const allowed = eliteLevelList(c);
+    return !allowed || allowed.includes(lv);
+  });
 }
 
 /** 체급 선택 칩 — 종별을 고를 때만 보인다(전체 종별은 통합 랭킹) */
@@ -1602,6 +1648,35 @@ function memoOf(idx) {
 }
 function saveMemo(idx, obj) { localStorage.setItem('judo.memo.' + idx, JSON.stringify(obj)); }
 
+/** 스포츠다이어리 공식 입상 랭킹(종별·체급) — 순위·금은동 메달과 우리 DB 시즌 전적을 함께 보여 준다.
+    공동 순위(1,2,3,4,4,6…)는 전산망 그대로다. */
+function renderOfficialRanking(code, lv, off) {
+  const list = $('#dbList');
+  const head = el('div', 'db-rank-head');
+  head.innerHTML = `<b>${esc(String(off.season))} 공식 입상 랭킹</b> ${off.rows.length}명`
+    + ` <span class="hint">${esc(divisionName(code) || code)} · ${esc(lv)} · 스포츠다이어리 전산망</span>`;
+  list.appendChild(head);
+  off.rows.forEach((row) => {
+    const p = DATA.players[row.i];
+    const rk = row.r;
+    const rankHtml = `<div class="rank${rk <= 3 ? ' r' + rk : ''}">`
+      + `${rk <= 3 ? ['🥇', '🥈', '🥉'][rk - 1] : rk}</div>`;
+    const lvRow = p && p.lvst ? p.lvst[lvKeyOf(code, lv)] : null;
+    const recLine = lvRow ? `${lvRow.w}승${lvRow.l}패` : (p ? '시즌 전적 없음' : '수집 기록 없음');
+    const r = el('div', 'p-row');
+    r.innerHTML = `${rankHtml}<div class="ava">${esc((row.n || '?').slice(0, 1))}</div>
+      <div class="info"><div class="n">${esc(row.n)}</div>
+      <div class="m">${esc([row.t, lv].filter(Boolean).join(' · '))}</div></div>
+      <div class="rec"><div class="r">🥇${row.g} 🥈${row.s} 🥉${row.b}</div>
+      <div class="s">${esc(recLine)}</div></div>`;
+    if (p) r.onclick = () => openPlayer(row.i);
+    list.appendChild(r);
+  });
+  list.appendChild(el('p', 'db-src-note',
+    `스포츠다이어리 공식 입상 랭킹(${off.season} 시즌) — 금·은·동 메달 합산 순위, 공동 순위 그대로. `
+    + `오른쪽 우리 DB 전적은 이 종별·체급의 ${off.season} 시즌 엘리트 경기만 셉니다.`));
+}
+
 function renderDbList() {
   const list = $('#dbList');
   $('#dbDetail').classList.add('hidden');
@@ -1612,6 +1687,12 @@ function renderDbList() {
   const q = state.dbQuery.trim().toLowerCase();
   const isDiv = state.dbFilter !== 'all' && state.dbFilter !== 'memo';
   const lvSel = isDiv ? state.dbLevel : 'all';
+  const eliteOnly = state.dbFilter === 'all' || !isRecreationalDivision(state.dbFilter);
+  // 종별+체급을 고르면 스포츠다이어리 공식 입상 랭킹을 1순위로 그대로 보여 준다.
+  if (!q && isDiv && lvSel !== 'all' && eliteOnly) {
+    const off = officialRanking(state.dbFilter, lvSel);
+    if (off) { renderOfficialRanking(state.dbFilter, lvSel, off); return; }
+  }
   if (state.dbFilter === 'memo') {
     ids = Object.keys(localStorage)
       .filter((k) => k.startsWith('judo.memo.'))
@@ -1628,15 +1709,20 @@ function renderDbList() {
     ids.sort((a, b) => (Number(isElitePlayer(DATA.players[b])) - Number(isElitePlayer(DATA.players[a]))) || byRank(a, b));
     ids = ids.slice(0, 300);
   } else {
-    const eliteOnly = state.dbFilter === 'all' || !isRecreationalDivision(state.dbFilter);
     ids = Object.keys(DATA.players).filter((i) => {
       const p = DATA.players[i];
       if (!p || !p.n) return false;
-      if (isDiv && p.tg !== state.dbFilter) return false;
+      if (isDiv) {
+        // 종별 소속은 프로필(tg)이 아니라 그 시즌에 실제로 뛴 종별 기록(lvst)으로 정한다.
+        // 그래야 초등부 기록이 중학부 목록으로 넘어오지 않는다.
+        if (eliteOnly) {
+          if (!inDivision(p, state.dbFilter)) return false;
+        } else if (p.tg !== state.dbFilter) return false;
+      }
       if (isDiv && lvSel !== 'all') {
         if (eliteOnly) {
-          // 그 체급에서 이번 시즌 엘리트 경기를 뛴 선수만(체급별 독립 랭킹)
-          if (!(p.lvst && p.lvst[lvSel])) return false;
+          // 그 종별·체급에서 이번 시즌 엘리트 경기를 뛴 선수만(종별+체급별 독립 랭킹)
+          if (!(p.lvst && p.lvst[lvKeyOf(state.dbFilter, lvSel)])) return false;
         } else if (p.lv !== lvSel) return false;
       }
       // 당해 시즌 엘리트 출전 기록이 없는 선수·비공인 체급 선수는 랭킹에서 제외(생활체육부 종별은 그대로)
@@ -1647,7 +1733,8 @@ function renderDbList() {
     const scoreAt = (i) => {
       const p = DATA.players[i];
       if (!eliteOnly) return allScoreOf(p);
-      return (lvSel !== 'all' && p.lvst && p.lvst[lvSel]) ? p.lvst[lvSel].rk : rankScoreOf(p);
+      const key = lvSel !== 'all' ? lvKeyOf(state.dbFilter, lvSel) : '';
+      return (key && p.lvst && p.lvst[key]) ? p.lvst[key].rk : rankScoreOf(p);
     };
     ids.sort((a, b) => scoreAt(b) - scoreAt(a)
       || ((DATA.players[b].sw || 0) + (DATA.players[b].sl || 0)) - ((DATA.players[a].sw || 0) + (DATA.players[a].sl || 0))
@@ -1662,7 +1749,6 @@ function renderDbList() {
       head.innerHTML = `검색 결과 <b>${ids.length}</b>명 <span class="hint">전체 DB · 엘리트 우선 · 랭킹점수 순</span>`;
     } else {
       const label = isDiv ? `${divisionName(state.dbFilter) || ''} ${lvSel !== 'all' ? '· ' + lvSel : '· 전체 체급'}` : '전체 종별';
-      const eliteOnly = state.dbFilter === 'all' || !isRecreationalDivision(state.dbFilter);
       head.innerHTML = eliteOnly
         ? `<b>${seasonYear()} 시즌 랭킹</b> Top ${ids.length} <span class="hint">${esc(label)} · 전국 엘리트 성적 기준</span>`
         : `랭킹 <b>Top ${ids.length}</b> <span class="hint">${esc(label)} · 통산 입상 + 보정 승률 + 경기량</span>`;
@@ -1680,17 +1766,17 @@ function renderDbList() {
     const m = memoOf(idx);
     const row = el('div', 'p-row');
     const rk = i + 1;
-    const lvRow = (lvSel !== 'all' && p.lvst && p.lvst[lvSel]) ? p.lvst[lvSel] : null;
+    const lvRow = (lvSel !== 'all' && p.lvst && p.lvst[lvKeyOf(state.dbFilter, lvSel)]) ? p.lvst[lvKeyOf(state.dbFilter, lvSel)] : null;
     const rowW = lvRow ? (lvRow.w || 0) : (p.sw || 0);
     const rowL = lvRow ? (lvRow.l || 0) : (p.sl || 0);
     const rowScore = lvRow ? lvRow.rk : (isRecreationalDivision(state.dbFilter) ? allScoreOf(p) : rankScoreOf(p));
     const rankHtml = ranked ? `<div class="rank${rk <= 3 ? ' r' + rk : ''}">${rk <= 3 ? ['🥇', '🥈', '🥉'][rk - 1] : rk}</div>` : '';
     // 종별을 고른 목록에서는 머리말에 종별이 이미 있어 행에서는 생략한다
-    const divLabel = isDiv ? '' : (p.div || '');
+    const divLabel = isDiv ? '' : (p.sdiv || p.div || '');
     row.innerHTML = `${rankHtml}<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
       <div class="info"><div class="n">${esc(p.n)} ${m ? '<span style="font-size:10px;color:#f6c445">✎메모</span>' : ''}
       ${m && m.grip ? `<span style="font-size:10px;color:#38bdf8">${m.grip === 'right' ? '우잡기' : '좌잡기'}</span>` : ''}</div>
-      <div class="m">${esc([p.t, divLabel, lvSel !== 'all' ? lvSel : p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
+      <div class="m">${esc([p.t, divLabel, lvSel !== 'all' ? lvSel : (p.slv || p.lv)].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
       <div class="rec"><div class="r">${ranked ? `${rowW}승${rowL}패` : (p.w == null ? '—' : `${p.w}승${p.l}패`)}</div>
       <div class="s">${ranked ? ((rowW + rowL) ? `승률 ${Math.round(rowW * 100 / (rowW + rowL))}%` : '시즌 전적 없음') + ` · ${rowScore}점`
         : (p.rate != null ? `승률 ${p.rate}%` : '기록 없음')}</div></div>`;
@@ -1721,7 +1807,7 @@ async function openPlayer(idx, opts = {}) {
 
   const head = el('div', 'card detail-head');
   head.innerHTML = `<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
-    <div><h2>${esc(p.n)}</h2><p>${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${p.b ? ` · ${p.b}년생` : ''}</p></div>`;
+    <div><h2>${esc(p.n)}</h2><p>${esc([p.t, p.sdiv || p.div, p.slv || p.lv].filter(Boolean).join(' · '))}${p.b ? ` · ${p.b}년생` : ''}</p></div>`;
   box.appendChild(head);
 
   const stats = el('div', 'card');
