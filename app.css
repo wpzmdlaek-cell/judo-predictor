@@ -367,6 +367,11 @@ select, input { font: inherit; color: inherit; }
 .match .empty-side { color: var(--dim); font-size: 10.5px; }
 
 .medal-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+/* 확인된 메달이 없을 때의 안내 문구 — 칩 칸이 아니라 카드 폭 전체를 쓴다 */
+.medal-row .none-txt {
+  grid-column: 1 / -1; margin: 2px 0; padding: 10px 4px; font-size: 12.5px;
+  line-height: 1.5; text-align: center;
+}
 .medal-chip {
   min-width: 0;
   background: #0e1828; border: 1px solid var(--line); border-radius: 11px;
