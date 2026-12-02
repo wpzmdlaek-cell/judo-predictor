@@ -1,0 +1,25 @@
+name: deploy-v12
+
+on:
+  workflow_dispatch:
+
+  permissions:
+    contents: write
+
+    jobs:
+      deploy:
+          runs-on: ubuntu-latest
+              steps:
+                    - uses: actions/checkout@v4
+                          - name: Apply bundle
+                                  run: |
+                                            set -e
+                                                      tar xzf v12-bundle.tar.gz
+                                                                rm v12-bundle.tar.gz
+                                                                          rm .github/workflows/deploy-v12.yml
+                                                                                    git config user.name "wpzmdlaek-cell"
+                                                                                              git config user.email "wpzmdlaek-cell@users.noreply.github.com"
+                                                                                                        git add -A
+                                                                                                                  git commit -m "feat(v12): 캐시 즉시 갱신 + 미개최 체급 메달/종료 판정 + 생활체육 랭킹 제외 + 기술 상성 표본 보정"
+                                                                                                                            git push
+                                                                                                                            
