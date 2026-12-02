@@ -1071,7 +1071,9 @@ def main():
         keep = old_index.get(idx)
         if keep and keep.get("det"):
             keep = dict(keep)
-            keep["n"] = base.get("name") or keep.get("n")
+            # 이름은 프로필(상세 파일)을 우선한다. 대회 명단의 이름은 오기·동명이인
+            # 매칭 오류가 있어(같은 PlayerIDX에 다른 이름) 프로필을 덮어쓰지 않는다.
+            keep["n"] = keep.get("n") or base.get("name")
             keep["div"] = base.get("division") or keep.get("div")
             keep["lv"] = base.get("level") or keep.get("lv")
             index[idx] = keep
