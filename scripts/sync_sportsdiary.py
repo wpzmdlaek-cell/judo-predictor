@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+스포츠다이어리 유도 전산망(judo.sportsdiary.co.kr) 수집기
+=========================================================
+정적 JSON DB를 만들어 GitHub Pages 앱이 브라우저에서 바로 읽게 한다.
+(CORS 때문에 브라우저에서 직접 호출할 수 없으므로 서버측에서 모아 JSON으로 굽는다.)
+
+수집 경로
+  1) 대회 목록      POST /M_Player/Ajax/analysis-Search-MatchTitle.asp
+  2) 종별/체급 목록  POST /ajax/judo_OS/Management/LevelInfo_sum_NowGame_day.ashx
+  3) 체급 정보       POST /ajax/judo_os/GGameLevelInfo.ashx        (RGameLevelidx, 참가인원)
+  4) 대진표/경기결과  POST /ajax/judo_os/GGameResultList.ashx
+  5) 선수 프로필     POST /M_Player/Ajax/analysis-match-result.asp          (출생연도·소속)
+  6) 통산 전적       POST /M_Player/Ajax/analysis-match-result-total.asp    (48전 28승 20패(58%))
+  7) 대회별 성적     POST /M_Player/Ajax/analysis-match-result-gameresult.asp
+  8) 기술별 득실점   POST /M_Player/Ajax/analysis-match-result-skillresult.asp (iSkillResult)
+  9) 입상 이력       POST /M_Player/Ajax/record-srch-winner.asp
+ 10) 경기 기술로그   POST /M_Player/Ajax/record-film-DetailScore-Sch.asp
+
+주의
+  - 선수 식별은 반드시 PlayerIDX(=UserIDX)로 한다. 동명이인(도개중 이유찬 44065 /
+    도개고 이유찬 22871)이 있어 이름으로는 절대 합치지 않는다.
+  - 수집 실패·자료 없음은 "기록 없음"으로 남기고 숫자를 지어내지 않는다.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.path.join(ROOT, "data")
+CACHE = os.path.join(ROOT, ".cache-sd")
+UA = ("Mozilla/5.0 (Linux; Android 13; SM-G991N) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+HOST = "https://judo.sportsdiary.co.kr"
+KST = timezone(timedelta(hours=9))
+
+DIVISIONS = [("21001", "남자중학부"), ("31001", "남자고등부")]
+# 생활체육·시도 단위 대회는 제외하고 전국 규모 엘리트 대회만 수집한다.
+ELITE_HINTS = ("전국", "연맹전", "회장기", "청소년유도선수권", "소년체육대회", "체육대회")
+EXCLUDE_HINTS = ("생활체육", "동호인", "시장배", "시장기", "교육감배", "회장배", "시회장배",
+                 "시장기", "구청장", "군수배", "KATA", "테스트", "대학", "어린이")
+
+_cache_lock = threading.Lock()
+STATS = {"req": 0, "err": 0, "cached": 0}
+
+
+# --------------------------------------------------------------------------- net
+def _cache_path(key: str) -> str:
+    return os.path.join(CACHE, hashlib.sha1(key.encode()).hexdigest() + ".txt")
+
+
+def _http(url: str, data: bytes | None, headers: dict, timeout: int = 40, retries: int = 3) -> str:
+    last = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (500, 502, 503, 504):
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(0.8 * (attempt + 1))
+    raise last  # type: ignore[misc]
+
+
+def _cached(key: str, ttl: float, producer):
+    path = _cache_path(key)
+    if ttl > 0 and os.path.exists(path):
+        age = time.time() - os.path.getmtime(path)
+        if age < ttl:
+            with _cache_lock:
+                STATS["cached"] += 1
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+    txt = producer()
+    os.makedirs(CACHE, exist_ok=True)
+    with _cache_lock:
+        STATS["req"] += 1
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(txt)
+    return txt
+
+
+def post_form(path: str, data: dict, ref: str, ttl: float = 0) -> str:
+    def go():
+        body = urllib.parse.urlencode(data).encode()
+        return _http(HOST + path, body, {
+            "Referer": HOST + ref,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "User-Agent": UA,
+        })
+
+    return _cached("form|" + path + "|" + json.dumps(data, sort_keys=True, ensure_ascii=False), ttl, go)
+
+
+def post_json(path: str, obj: dict, ref: str = "https://judo.sportsdiary.co.kr/", ttl: float = 0) -> str:
+    def go():
+        return _http(HOST + path, json.dumps(obj).encode(), {
+            "Referer": ref,
+            "Content-Type": "application/json; charset=UTF-8",
+            "User-Agent": UA,
+            "X-Requested-With": "XMLHttpRequest",
+        })
+
+    return _cached("json|" + path + "|" + json.dumps(obj, sort_keys=True, ensure_ascii=False), ttl, go)
+
+
+def hexidx(v) -> str:
+    """전적 조회 API는 선수ID를 아스키 16진 문자열로 요구한다."""
+    return "".join("%02x" % ord(c) for c in str(v))
+
+
+# ------------------------------------------------------------------- endpoint wrappers
+def fetch_tournaments(year: int) -> list[dict]:
+    h = post_form("/M_Player/Ajax/analysis-Search-MatchTitle.asp",
+                  {"SDate": str(year), "EnterType": ""},
+                  "/M_Player/Analysis/analysis-match-result.asp", ttl=86400)
+    out = []
+    for m in re.finditer(r"<option value='(\d+)'>([^<]*)</option>", h):
+        gid, name = m.group(1), m.group(2).strip()
+        if gid == "00" or not name:
+            continue
+        out.append({"id": gid, "name": re.sub(r"\s+", " ", name), "year": year})
+    return out
+
+
+def fetch_level_catalog(team_gb: str, gid: str) -> list[dict]:
+    raw = post_json("/ajax/judo_OS/Management/LevelInfo_sum_NowGame_day.ashx",
+                    {"SportsGb": "judo", "TeamGb": team_gb, "GameTitleIDX": str(gid), "strGameDay": ""},
+                    ttl=86400)
+    try:
+        arr = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return []
+    return [x for x in arr if x.get("Level") and x.get("LevelNm")]
+
+
+def fetch_level_info(gid: str, team_gb: str, sex: str, level: str) -> dict | None:
+    raw = post_json("/ajax/judo_os/GGameLevelInfo.ashx",
+                    {"SportsGb": "judo", "GameTitleIDX": str(gid), "TeamGb": team_gb,
+                     "Sex": sex, "Level": level, "GroupGameGb": "sd040001"}, ttl=600)
+    try:
+        arr = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    return arr[0] if arr else None
+
+
+def fetch_results(gid: str, team_gb: str, sex: str, level: str, rglidx: str) -> list[dict]:
+    raw = post_json("/ajax/judo_os/GGameResultList.ashx",
+                    {"SportsGb": "judo", "GameTitleIDX": str(gid), "TeamGb": team_gb,
+                     "Sex": sex, "Level": level, "GroupGameGb": "sd040001",
+                     "RGameLevelidx": str(rglidx)}, ttl=600)
+    try:
+        arr = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return []
+    return [g for g in arr if g.get("GameNum") and g.get("GameNum") != "0"]
+
+
+def fetch_total(idx: str) -> dict:
+    """통산 전적 문자열 → {wins, losses, games, winRate}"""
+    txt = post_form("/M_Player/Ajax/analysis-match-result-total.asp",
+                    {"SDate": "", "EDate": "", "iPlayerIDX": hexidx(idx), "GameTitleIDX": ""},
+                    "/M_Player/Analysis/analysis-match-result.asp", ttl=43200)
+    txt = txt.strip()
+    m = re.search(r"(\d+)전\s*(\d+)승\s*(\d+)패(?:\((\d+)%\))?", txt)
+    if not m:
+        return {"raw": txt[:40] or None}
+    return {"games": int(m.group(1)), "wins": int(m.group(2)),
+            "losses": int(m.group(3)), "winRate": int(m.group(4) or 0), "raw": txt}
+
+
+def _arrays(html: str, names: list[str]) -> dict:
+    out = {}
+    for n in names:
+        m = re.search(r"var\s+" + n + r"\d?\s*=\s*'([^']*)'", html)
+        if not m:
+            m = re.search(r'var\s+' + n + r'\d?\s*=\s*"([^"]*)"', html)
+        out[n] = m.group(1).split("^")[1:] if m else []
+    return out
+
+
+def fetch_profile(idx: str) -> dict:
+    html = post_form("/M_Player/Ajax/analysis-match-result.asp",
+                     {"SDate": "", "EDate": "", "iPlayerIDX": hexidx(idx), "GameTitleIDX": ""},
+                     "/M_Player/Analysis/analysis-match-result.asp", ttl=43200)
+    name = re.search(r"<h3>\s*([^<\s]+)\s*<span class=\"en-name\">", html)
+    team = re.search(r"<dt>소속</dt>\s*<dd>\s*<ul>\s*<li>\s*([^<]+?)\s*</li>", html)
+    birth = re.search(r"<dt>출생 연도</dt>\s*<dd>\s*(\d{4})", html)
+    many = re.search(r"iSpecialtyDtlName5arr\[max_index\]|iManyPointNm", html)
+    return {
+        "name": name.group(1).strip() if name else None,
+        "team": team.group(1).strip() if team else None,
+        "birth": int(birth.group(1)) if birth else None,
+    }
+
+
+def fetch_gameresults(idx: str) -> list[dict]:
+    html = post_form("/M_Player/Ajax/analysis-match-result-gameresult.asp",
+                     {"SDate": "", "EDate": "", "iPlayerIDX": hexidx(idx), "GameTitleIDX": ""},
+                     "/M_Player/Analysis/analysis-match-result.asp", ttl=43200)
+    a = _arrays(html, ["iGameTitleName", "iTitleResultName", "iLevelName", "iGameYear", "iGroupGameGbName"])
+    n = max(len(a["iGameTitleName"]), len(a["iTitleResultName"]))
+    rows = []
+    for i in range(n):
+        def g(k):
+            return a[k][i] if i < len(a[k]) else ""
+        if not g("iGameTitleName"):
+            continue
+        rows.append({"tournament": g("iGameTitleName"), "result": g("iTitleResultName"),
+                     "level": g("iLevelName"), "year": g("iGameYear"), "type": g("iGroupGameGbName")})
+    return rows
+
+
+SKILL_NAMES = None
+
+
+def fetch_skills(idx: str) -> dict:
+    """iSkillResult: 기술별 득점(iJumsu2)/실점(iJumsu3) 카운트."""
+    html = post_form("/M_Player/Ajax/analysis-match-result-skillresult.asp",
+                     {"SDate": "", "EDate": "", "iPlayerIDX": hexidx(idx), "GameTitleIDX": ""},
+                     "/M_Player/Analysis/analysis-match-result.asp", ttl=43200)
+    names = re.search(r"iSpecialtyDtlName2\s*=\s*'([^']*)'", html)
+    win = re.search(r"iJumsu2\s*=\s*'([^']*)'", html)
+    lose = re.search(r"iJumsu3\s*=\s*'([^']*)'", html)
+    if not (names and win and lose):
+        return {"win": [], "loss": [], "empty": True}
+    names = names.group(1).split("^")[1:]
+    w = [int(x or 0) for x in win.group(1).split("^")[1:]]
+    l = [int(x or 0) for x in lose.group(1).split("^")[1:]]
+    rows_w = [{"tech": n, "n": w[i] if i < len(w) else 0} for i, n in enumerate(names)]
+    rows_l = [{"tech": n, "n": l[i] if i < len(l) else 0} for i, n in enumerate(names)]
+    rows_w = sorted([r for r in rows_w if r["n"] > 0], key=lambda r: -r["n"])
+    rows_l = sorted([r for r in rows_l if r["n"] > 0], key=lambda r: -r["n"])
+    return {"win": rows_w, "loss": rows_l,
+            "winTotal": sum(r["n"] for r in rows_w), "lossTotal": sum(r["n"] for r in rows_l)}
+
+
+def fetch_medals(idx: str, since: str = "2023-01-01") -> list[dict]:
+    html = post_form("/M_Player/Ajax/record-srch-winner.asp",
+                     {"SDate": since, "EDate": "", "GroupGameGb": "sd040001", "TeamGb": "",
+                      "Level": "", "Selschgubun": "schuser", "Txtname": hexidx(idx)},
+                     "/M_Player/Record/record-srch-winner.asp", ttl=43200)
+    a = _arrays(html, ["iGameScoreIDX", "iGameTitleIDX", "iTeamNm", "iTitleResultName",
+                       "iTeamGbName", "iLevelName", "iGroupGameGbName", "iGameYyyy"])
+    rows = []
+    for i, gid in enumerate(a["iGameTitleIDX"]):
+        def g(k):
+            return a[k][i] if i < len(a[k]) else ""
+        rows.append({"gid": gid, "result": g("iTitleResultName"), "division": g("iTeamGbName"),
+                     "level": g("iLevelName"), "team": g("iTeamNm"), "scoreIdx": g("iGameScoreIDX")})
+    return rows
+
+
+def fetch_match_log(idx: str, score_idx: str) -> dict | None:
+    """한 대회 한 경기의 기술 로그(시간·선수·기술·판정)."""
+    if not score_idx:
+        return None
+    html = post_form("/M_Player/Ajax/record-film-DetailScore-Sch.asp",
+                     {"iPlayerIDX": hexidx(idx), "iGameScoreIDX": score_idx},
+                     "/M_Player/Record/record-srch-win.asp")
+    if "상세 스코어" not in html:
+        return None
+    res = re.search(r'iPlayerResultName = "([^"]*)"', html)
+    left = re.search(r'id="DP_Edit_LPlayer">([^<]*)<', html)
+    right = re.search(r'id="DP_Edit_RPlayer">([^<]*)<', html)
+    lt = re.search(r'id="DP_Edit_LPlayer">[\s\S]{0,300}?class="player-school"[^>]*>([^<]*)<', html)
+    rt = re.search(r'id="DP_Edit_RPlayer">[\s\S]{0,300}?class="player-school"[^>]*>([^<]*)<', html)
+    events = []
+    for m in re.finditer(
+            r'var iResultName = "([^"]*)";\s*var iSpecialtyDtlName = "([^"]*)";\s*'
+            r'var iCheckTime = "([^"]*)";\s*var iUserName = "([^"]*)";\s*'
+            r'var iLRPlayerType1 = "([^"]*)";\s*var iOverTime = "([^"]*)"', html):
+        names = m.group(1).split("^")[1:]
+        techs = m.group(2).split("^")[1:]
+        times = m.group(3).split("^")[1:]
+        users = m.group(4).split("^")[1:]
+        sides = m.group(5).split("^")[1:]
+        overs = m.group(6).split("^")[1:]
+        for i in range(len(times)):
+            events.append({
+                "t": times[i] if i < len(times) else "",
+                "player": users[i] if i < len(users) else "",
+                "side": sides[i] if i < len(sides) else "",
+                "type": names[i] if i < len(names) else "",
+                "tech": (techs[i] if i < len(techs) else "").strip("()"),
+                "over": (overs[i] if i < len(overs) else "") == "1",
+            })
+    return {
+        "result": res.group(1) if res else "",
+        "left": {"name": left.group(1) if left else "", "team": lt.group(1) if lt else ""},
+        "right": {"name": right.group(1) if right else "", "team": rt.group(1) if rt else ""},
+        "events": events,
+    }
+
+
+# ------------------------------------------------------------------ parsing helpers
+def method_from(nm: str) -> str:
+    """'승(한판)' → '한판'"""
+    m = re.search(r"\(([^)]+)\)", nm or "")
+    return m.group(1) if m else ""
+
+
+def bracket_size(player_count: int) -> int:
+    n = 2
+    while n < player_count:
+        n *= 2
+    return max(n, 2)
+
+
+def round_of(size: int, round_no: int) -> str:
+    """라운드 표기: 64강 → 32강 → … → 4강 → 결승"""
+    players = size >> (round_no - 1)
+    return "결승" if players <= 2 else f"{players}강"
+
+
+def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], player_count: int) -> dict:
+    size = bracket_size(max(player_count, 2))
+    rounds = max(1, size.bit_length() - 1)
+    players: dict[str, dict] = {}
+    matches = []
+    for g in games:
+        ln, rn = g.get("LPlayerNum", ""), g.get("RPlayerNum", "")
+        for num, side in ((ln, "L"), (rn, "R")):
+            if not num:
+                continue
+            players[num] = {
+                "num": int(num),
+                "idx": g.get(side + "PlayerIDX", ""),
+                "name": g.get(side + "PlayerName", ""),
+                "team": "",  # GGameResultList에는 소속이 없음 → 선수DB에서 채움
+            }
+        # 라운드: 서버 Round가 부전/기권 경기에서 비어 있어 슬롯 번호로 역산한다.
+        # 두 선수의 슬롯이 처음으로 같은 2^r 블록에 들어가는 r이 그 경기의 라운드다.
+        nums = sorted(int(x) for x in (ln, rn) if str(x).isdigit())
+        if len(nums) == 2:
+            s, t = nums[0] - 101, nums[1] - 101
+            rnd = next((r for r in range(1, rounds + 1) if s >> r == t >> r), rounds)
+            mindex = s >> rnd
+        else:
+            rnd, mindex = 1, 0
+        lres = g.get("LPlayerResultNm") or ""
+        rres = g.get("RPlayerResultNm") or ""
+        winner = "L" if lres else ("R" if rres else None)
+        matches.append({
+            "gameNum": int(g.get("GameNum") or 0),
+            "round": rnd,
+            "matchIndex": max(0, mindex),
+            "date": (g.get("GameDay") or "")[:10],
+            "left": {"num": int(ln) if str(ln).isdigit() else None,
+                     "idx": g.get("LPlayerIDX", ""), "name": g.get("LPlayerName", ""),
+                     "jumsu": g.get("LJumsu", ""), "result": lres},
+            "right": {"num": int(rn) if str(rn).isdigit() else None,
+                      "idx": g.get("RPlayerIDX", ""), "name": g.get("RPlayerName", ""),
+                      "jumsu": g.get("RJumsu", ""), "result": rres},
+            "winner": winner,
+            "method": method_from(lres or rres),
+            "roundName": round_of(size, rnd),
+        })
+
+    # 메달: 결승 승자 금, 패자 은, 준결승 패자 동2
+    medals = {}
+    final = next((m for m in matches if m["round"] == rounds), None)
+    if final and final["winner"]:
+        win_side = final["left"] if final["winner"] == "L" else final["right"]
+        lose_side = final["right"] if final["winner"] == "L" else final["left"]
+        medals["gold"] = {"idx": win_side["idx"], "name": win_side["name"], "num": win_side["num"]}
+        medals["silver"] = {"idx": lose_side["idx"], "name": lose_side["name"], "num": lose_side["num"]}
+    bronze = []
+    for m in matches:
+        if m["round"] == rounds - 1 and m["round"] >= 1:
+            loser = m["right"] if m["winner"] == "L" else m["left"]
+            if m["winner"]:
+                bronze.append({"idx": loser["idx"], "name": loser["name"], "num": loser["num"]})
+    if bronze:
+        medals["bronze"] = bronze
+
+    return {
+        "levelCode": level["code"], "levelName": level["name"],
+        "teamGb": div["code"], "teamGbName": div["name"], "rglidx": level.get("rglidx"),
+        "playerCount": player_count, "bracketSize": size, "rounds": rounds,
+        "roundNames": [round_of(size, r) for r in range(1, rounds + 1)],
+        "players": sorted(players.values(), key=lambda p: p["num"]),
+        "matches": sorted(matches, key=lambda m: (m["round"], m["matchIndex"], m["gameNum"])),
+        "medals": medals,
+        "completed": bool(final and final["winner"]),
+    }
+
+
+# ---------------------------------------------------------------------- collection
+def collect_all(refresh_recent_days: int = 45, skip_old: bool = True) -> dict:
+    now = datetime.now(KST)
+    tournaments: dict[str, dict] = {}
+    for year in (now.year, now.year - 1):
+        for t in fetch_tournaments(year):
+            if any(x in t["name"] for x in EXCLUDE_HINTS):
+                continue
+            if not any(x in t["name"] for x in ELITE_HINTS):
+                continue
+            tournaments[t["id"]] = t
+
+    print(f"[i] 대상 대회 {len(tournaments)}개", flush=True)
+
+    # 대회별 체급·경기 수집
+    collected: dict[str, dict] = {}
+    for n, (gid, t) in enumerate(sorted(tournaments.items(), key=lambda kv: -int(kv[0])), 1):
+        out_path = os.path.join(DATA, "matches", f"{gid}.json")
+        if skip_old and os.path.exists(out_path):
+            with open(out_path, encoding="utf-8") as f:
+                prev = json.load(f)
+            last = prev.get("lastGameDay") or ""
+            fresh = last and (now.date() - datetime.fromisoformat(last).date()).days <= refresh_recent_days
+            if not fresh:
+                collected[gid] = prev
+                continue
+        data = {"id": gid, "name": t["name"], "year": t["year"], "divisions": []}
+        last_day = ""
+        for div_code, div_name in DIVISIONS:
+            div = {"code": div_code, "name": div_name, "levels": []}
+            try:
+                catalog = fetch_level_catalog(div_code, gid)
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! {gid} {div_name} 목록 실패 {e}", flush=True)
+                catalog = []
+            for cat in catalog:
+                level = {"code": cat["Level"], "name": cat["LevelNm"]}
+                try:
+                    info = fetch_level_info(gid, div_code, cat.get("Sex") or "Man", cat["Level"])
+                except Exception:  # noqa: BLE001
+                    info = None
+                if not info:
+                    continue
+                level.update(rglidx=info.get("RGameLevelidx"), playerCount=int(info.get("PlayerCnt") or 0),
+                             gameType=info.get("GameType"))
+                try:
+                    games = fetch_results(gid, div_code, cat.get("Sex") or "Man", cat["Level"], level["rglidx"])
+                except Exception as e:  # noqa: BLE001
+                    print(f"  ! {gid} {level['name']} 결과 실패 {e}", flush=True)
+                    games = []
+                if not games and not level["playerCount"]:
+                    continue
+                bracket = build_level_bracket(gid, div, level, games, level["playerCount"])
+                div["levels"].append(bracket)
+                for m in bracket["matches"]:
+                    if m["date"] and m["date"] > last_day:
+                        last_day = m["date"]
+            if div["levels"]:
+                data["divisions"].append(div)
+        data["lastGameDay"] = last_day
+        data["gameCount"] = sum(len(l["matches"]) for d in data["divisions"] for l in d["levels"])
+        os.makedirs(os.path.join(DATA, "matches"), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        collected[gid] = data
+        print(f"[{n}/{len(tournaments)}] {gid} {t['name'][:34]} levels={sum(len(d['levels']) for d in data['divisions'])} "
+              f"games={data['gameCount']}", flush=True)
+    return collected
+
+
+def pick_featured(collected: dict[str, dict]) -> str | None:
+    best = None
+    for gid, d in collected.items():
+        if d.get("gameCount"):
+            if best is None or (d.get("lastGameDay") or "") > (collected[best].get("lastGameDay") or ""):
+                best = gid
+    return best
+
+
+RECENT_MEDAL_DAYS = (datetime.now(KST) - timedelta(days=120)).strftime("%Y-%m-%d")
+DOGAE_IDS = ("43391", "44065", "45337")  # 박준현·이유찬·장호진 (도개중, USER.md 사업/가족 맥락)
+
+
+def gather_players(collected: dict[str, dict], featured: str | None) -> tuple[dict[str, dict], set[str]]:
+    """모든 경기 참가자(가벼운 색인)와, 상세 기록을 수집할 대상(deep)을 나눈다."""
+    ids: dict[str, dict] = {}
+    deep: set[str] = set()
+
+    def add(idx: str, name: str, div: dict, lv: dict):
+        if not idx or not name:
+            return
+        cur = ids.get(idx)
+        if cur is None:
+            ids[idx] = {"idx": idx, "name": name, "division": div["name"], "level": lv["levelName"],
+                        "teamGb": div["code"], "levelCode": lv["levelCode"]}
+        elif cur.get("level") != lv["levelName"] and not cur.get("levels"):
+            cur["levels"] = sorted({cur.get("level") or "", lv["levelName"]} - {""})
+
+    for gid, d in collected.items():
+        for div in d["divisions"]:
+            for lv in div["levels"]:
+                for m in lv["matches"]:
+                    add(m["left"]["idx"], m["left"]["name"], div, lv)
+                    add(m["right"]["idx"], m["right"]["name"], div, lv)
+                if gid == featured:
+                    for p in lv["players"]:
+                        add(p["idx"], p["name"], div, lv)
+                        deep.add(p["idx"])
+                medals = lv.get("medals") or {}
+                recent = (d.get("lastGameDay") or "") >= RECENT_MEDAL_DAYS
+                for key in ("gold", "silver"):
+                    if recent and medals.get(key, {}).get("idx"):
+                        deep.add(medals[key]["idx"])
+                for b in (medals.get("bronze", []) or []) if recent else []:
+                    if b.get("idx"):
+                        deep.add(b["idx"])
+    deep |= {i for i in DOGAE_IDS}
+    return ids, deep
+
+
+def enrich_players(ids: dict[str, dict], featured_players: set[str], workers: int = 6,
+                   include_all: bool = True) -> dict[str, dict]:
+    targets = [k for k in ids if include_all or k in featured_players]
+    lock = threading.Lock()
+    done = [0]
+
+    def work(idx: str):
+        rec = dict(ids[idx])
+        try:
+            rec["profile"] = fetch_profile(idx)
+        except Exception:  # noqa: BLE001
+            rec["profile"] = {}
+        try:
+            rec["total"] = fetch_total(idx)
+        except Exception:  # noqa: BLE001
+            rec["total"] = {}
+        try:
+            rec["skills"] = fetch_skills(idx)
+        except Exception:  # noqa: BLE001
+            rec["skills"] = {"win": [], "loss": [], "empty": True}
+        try:
+            rec["achievements"] = fetch_gameresults(idx)
+        except Exception:  # noqa: BLE001
+            rec["achievements"] = []
+        try:
+            rec["medals"] = fetch_medals(idx)
+        except Exception:  # noqa: BLE001
+            rec["medals"] = []
+        with lock:
+            done[0] += 1
+            if done[0] % 50 == 0:
+                print(f"    선수 {done[0]}/{len(targets)}", flush=True)
+        return idx, rec
+
+    out: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for idx, rec in ex.map(work, targets):
+            out[idx] = rec
+    return out
+
+
+def build_h2h(collected: dict[str, dict]) -> dict:
+    pairs: dict[str, list] = {}
+
+    def key(a: str, b: str) -> str:
+        return f"{a}-{b}" if a <= b else f"{b}-{a}"
+
+    for gid, d in collected.items():
+        for div in d["divisions"]:
+            for lv in div["levels"]:
+                for m in lv["matches"]:
+                    li, ri = m["left"]["idx"], m["right"]["idx"]
+                    if not (li and ri and m["winner"]):
+                        continue
+                    winner_idx = li if m["winner"] == "L" else ri
+                    loser_idx = ri if m["winner"] == "L" else li
+                    wname = m["left"]["name"] if m["winner"] == "L" else m["right"]["name"]
+                    lname = m["right"]["name"] if m["winner"] == "L" else m["left"]["name"]
+                    pairs.setdefault(key(li, ri), []).append({
+                        "gid": gid, "tournament": d["name"], "date": m["date"],
+                        "level": lv["levelName"], "division": div["name"],
+                        "winner": winner_idx, "winnerName": wname,
+                        "loser": loser_idx, "loserName": lname,
+                        "method": m["method"], "round": m["roundName"],
+                    })
+    for v in pairs.values():
+        v.sort(key=lambda x: x["date"], reverse=True)
+    return pairs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--full", action="store_true", help="오래된 대회까지 다시 수집")
+    ap.add_argument("--no-player-stats", action="store_true", help="선수 상세 수집 생략(빠른 갱신)")
+    ap.add_argument("--players", type=int, default=0, help="선수 상세 수집 최대 인원(0=전체)")
+    ap.add_argument("--skip-collect", action="store_true", help="대회 수집을 건너뛰고 저장된 JSON으로 선수만 갱신")
+    ap.add_argument("--refresh-days", type=int, default=45, help="최근 N일 내 경기가 있는 대회는 다시 수집")
+    ap.add_argument("--player-max-age", type=float, default=168,
+                    help="선수 상세를 재사용할 최대 나이(시간). 현재 대회 출전자는 항상 갱신")
+    args = ap.parse_args()
+
+    os.makedirs(DATA, exist_ok=True)
+    t0 = time.time()
+    if args.skip_collect:
+        collected = {}
+        for fp in sorted(os.listdir(os.path.join(DATA, "matches"))):
+            if fp.endswith(".json"):
+                with open(os.path.join(DATA, "matches", fp), encoding="utf-8") as f:
+                    d = json.load(f)
+                collected[d["id"]] = d
+    else:
+        collected = collect_all(refresh_recent_days=args.refresh_days, skip_old=not args.full)
+    featured = pick_featured(collected)
+    print(f"[i] 현재 대회(featured) = {featured} {collected[featured]['name'] if featured else '-'}", flush=True)
+
+    ids, deep = gather_players(collected, featured)
+    featured_players = deep & {p["idx"] for gid, d in collected.items() if gid == featured
+                               for dv in d["divisions"] for lv in dv["levels"] for p in lv["players"]}
+    print(f"[i] 선수 색인 {len(ids)}명 / 상세 수집 대상 {len(deep)}명", flush=True)
+
+    if not args.no_player_stats:
+        target = {}
+        for k, v in ids.items():
+            if k not in deep:
+                continue
+            f = os.path.join(DATA, "player", f"{k}.json")
+            fresh = os.path.exists(f) and (time.time() - os.path.getmtime(f)) < args.player_max_age * 3600
+            if k in featured_players or not fresh:
+                target[k] = v
+        if args.players:
+            target = dict(list(target.items())[: args.players])
+        print(f"[i] 선수 상세 갱신 대상 {len(target)}명 (재사용 {len(deep) - len(target)}명)", flush=True)
+        rich = enrich_players(target, deep)
+    else:
+        rich = {}
+
+    # 대회 색인(상세 파일에서 대회명을 참조하므로 먼저 만든다)
+    tindex = []
+    for gid, d in sorted(collected.items(), key=lambda kv: -int(kv[0])):
+        tindex.append({
+            "id": gid, "name": d["name"], "year": d["year"], "lastGameDay": d.get("lastGameDay"),
+            "gameCount": d.get("gameCount", 0),
+            "divisions": [{"code": dv["code"], "name": dv["name"],
+                           "levels": [{"code": l["levelCode"], "name": l["levelName"],
+                                       "players": l["playerCount"], "matches": len(l["matches"]),
+                                       "completed": l["completed"]} for l in dv["levels"]]}
+                          for dv in d["divisions"]],
+        })
+    tname = {t["id"]: t["name"] for t in tindex}
+
+    h2h = build_h2h(collected)
+
+    # 선수별 승리 방식 분포(한판/절반/지도/기타) — 대진표·상성 계산에 쓴다
+    wm: dict[str, dict] = {}
+    for gid, d in collected.items():
+        for div in d["divisions"]:
+            for lv in div["levels"]:
+                for m in lv["matches"]:
+                    if not m["winner"]:
+                        continue
+                    win_side = m["left"] if m["winner"] == "L" else m["right"]
+                    lose_side = m["right"] if m["winner"] == "L" else m["left"]
+                    meth = (m["method"] or "").strip()
+                    bucket = ("한판" if "한판" in meth else
+                              "절반" if ("절반" in meth or "우세" in meth or "유효" in meth) else
+                              "지도" if "지도" in meth or "반칙" in meth or "실격" in meth else "기타")
+                    for idx, side in ((win_side["idx"], "w"), (lose_side["idx"], "l")):
+                        if not idx:
+                            continue
+                        rec = wm.setdefault(idx, {"w": {"한판": 0, "절반": 0, "지도": 0, "기타": 0},
+                                                  "l": {"한판": 0, "절반": 0, "지도": 0, "기타": 0}})
+                        rec[side][bucket] += 1
+
+    def medal_counts(medals):
+        c = {"g": 0, "s": 0, "b": 0}
+        for m in medals:
+            r = m.get("result") or ""
+            if "금" in r:
+                c["g"] += 1
+            elif "은" in r:
+                c["s"] += 1
+            elif "동" in r:
+                c["b"] += 1
+        return c
+
+    # ---- 상세 파일(player/{idx}.json): 기술·입상·맞대결 ----
+    det_dir = os.path.join(DATA, "player")
+    os.makedirs(det_dir, exist_ok=True)
+    old_index = {}
+    old_path = os.path.join(DATA, "players.json")
+    if os.path.exists(old_path):
+        try:
+            with open(old_path, encoding="utf-8") as f:
+                old_index = json.load(f)
+        except Exception:  # noqa: BLE001
+            old_index = {}
+
+    index = {}
+    for idx, base in ids.items():
+        keep = old_index.get(idx)
+        if keep and keep.get("det"):
+            keep = dict(keep)
+            keep["n"] = base.get("name") or keep.get("n")
+            keep["div"] = base.get("division") or keep.get("div")
+            keep["lv"] = base.get("level") or keep.get("lv")
+            index[idx] = keep
+        else:
+            index[idx] = {"n": base.get("name"), "t": "", "b": None, "div": base.get("division"),
+                          "lv": base.get("level"), "tg": base.get("teamGb"), "det": 0}
+
+    detail_count = 0
+    for idx, rec in rich.items():
+        prof = rec.get("profile") or {}
+        total = rec.get("total") or {}
+        sk = rec.get("skills") or {}
+        medals = rec.get("medals") or []
+        acks = rec.get("achievements") or []
+        name = prof.get("name") or rec.get("name")
+        team = prof.get("team") or ""
+        entry = index.setdefault(idx, {"n": name, "t": "", "b": None, "div": rec.get("division"),
+                                       "lv": rec.get("level"), "tg": rec.get("teamGb"), "det": 0})
+        entry.update({"n": name, "t": team, "b": prof.get("birth"), "det": 1})
+        if total.get("games") is not None:
+            entry.update({"w": total["wins"], "l": total["losses"], "rate": total.get("winRate", 0)})
+        mc = medal_counts(medals)
+        entry.update({"g": mc["g"], "s": mc["s"], "bz": mc["b"]})
+        entry["tw"] = [[x["tech"], x["n"]] for x in sk.get("win", [])[:3]]
+        entry["tl"] = [[x["tech"], x["n"]] for x in sk.get("loss", [])[:3]]
+        if idx in wm:
+            entry["wm"] = wm[idx]
+
+        # 맞대결(상대별 승/패 + 최근 경기)
+        mine = {}
+        for key, meets in h2h.items():
+            a, b = key.split("-")
+            if idx not in (a, b):
+                continue
+            opp = b if a == idx else a
+            wins = sum(1 for m in meets if m["winner"] == idx)
+            mine[opp] = {
+                "w": wins, "l": len(meets) - wins,
+                "m": [{"d": m["date"], "g": m["gid"], "t": tname.get(m["gid"], m["tournament"]),
+                       "w": m["winner"], "m": m["method"], "r": m["round"], "lv": m["level"]}
+                      for m in meets[:5]],
+            }
+
+        detail = {
+            "i": idx, "n": name, "t": team, "b": prof.get("birth"),
+            "div": rec.get("division"), "lv": rec.get("level"), "tg": rec.get("teamGb"),
+            "rec": ({"g": total.get("games"), "w": total.get("wins"), "l": total.get("losses"),
+                     "r": total.get("winRate")} if total.get("games") is not None else None),
+            "skills": {"win": [[x["tech"], x["n"]] for x in sk.get("win", [])],
+                       "loss": [[x["tech"], x["n"]] for x in sk.get("loss", [])],
+                       "wt": sk.get("winTotal", 0), "lt": sk.get("lossTotal", 0)},
+            "med": [{"g": m.get("gid"), "n": tname.get(m.get("gid"), ""), "r": m.get("result"),
+                     "l": m.get("level"), "d": m.get("division")} for m in medals],
+            "ach": [{"n": a.get("tournament"), "r": a.get("result"), "l": a.get("level"),
+                     "y": a.get("year")} for a in acks],
+            "h2h": mine,
+            "syncedAt": datetime.now(KST).isoformat(timespec="seconds"),
+        }
+        with open(os.path.join(det_dir, f"{idx}.json"), "w", encoding="utf-8") as f:
+            json.dump(detail, f, ensure_ascii=False, separators=(",", ":"))
+        detail_count += 1
+
+    for idx, v in wm.items():
+        if idx in index and "wm" not in index[idx]:
+            index[idx]["wm"] = v
+
+    # 도개중 고정 선수는 상세가 없으면 색인만 보강
+    for fixed in DOGAE_IDS:
+        if fixed not in index:
+            try:
+                prof = fetch_profile(fixed)
+                index[fixed] = {"n": prof.get("name"), "t": prof.get("team"), "b": prof.get("birth"),
+                                "div": "남자중학부", "lv": None, "tg": "21001", "det": 0}
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! 고정 선수 {fixed} 실패 {e}", flush=True)
+
+    meta = {
+        "updatedAt": datetime.now(KST).isoformat(timespec="seconds"),
+        "source": "스포츠다이어리 유도 전산망 (judo.sportsdiary.co.kr)",
+        "featured": featured,
+        "featuredName": collected[featured]["name"] if featured else None,
+        "featuredLastDay": collected[featured].get("lastGameDay") if featured else None,
+        "counts": {
+            "tournaments": len(tindex),
+            "matches": sum(d.get("gameCount", 0) for d in collected.values()),
+            "players": len(index),
+            "detailed": detail_count,
+            "head2headPairs": len(h2h),
+        },
+        "stats": STATS,
+    }
+    with open(os.path.join(DATA, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(DATA, "tournaments.json"), "w", encoding="utf-8") as f:
+        json.dump(tindex, f, ensure_ascii=False, separators=(",", ":"))
+    with open(os.path.join(DATA, "players.json"), "w", encoding="utf-8") as f:
+        json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
+
+    print(f"[i] 완료 {time.time() - t0:.0f}s  players={len(index)} detail={detail_count} "
+          f"h2h={len(h2h)} req={STATS['req']} cached={STATS['cached']} err={STATS['err']}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

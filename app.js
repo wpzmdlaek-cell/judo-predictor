@@ -1,0 +1,1057 @@
+/* ============================================================
+   유도 승자예측 — app.js
+   데이터: 스포츠다이어리 유도 전산망 정적 JSON (scripts/sync_sportsdiary.py)
+   ============================================================ */
+'use strict';
+
+const DATA = {
+  meta: null,
+  tournaments: [],
+  players: {},        // idx -> {n,t,b,div,lv,tg,det,w,l,rate,g,s,bz,tw,tl,wm}
+  tIndex: {},         // gid -> tournament
+  brackets: {},       // gid -> matches json
+  details: {},        // idx -> detail json (lazy)
+  detailPending: {},
+};
+
+const state = {
+  tab: 'matchup',
+  A: null,
+  B: null,
+  pickSide: 'A',
+  pickerQuery: '',
+  gid: null,
+  divisionIdx: 0,
+  levelCode: null,
+  dbQuery: '',
+  dbFilter: 'all',
+  dbOpen: null,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+const el = (tag, cls, html) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (html != null) n.innerHTML = html;
+  return n;
+};
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const shortT = (t, n = 22) => {
+  let s2 = String(t || '').split('(')[0].trim();
+  if (s2.length > n) s2 = s2.slice(0, n - 1) + '…';
+  return s2;
+};
+const logistic = (x) => 1 / (1 + Math.exp(-x));
+
+function toast(msg, ms = 2200) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+
+/* ---------------------------------------------------------------- data loads */
+async function getJSON(path) {
+  const res = await fetch(path, { cache: 'no-cache' });
+  if (!res.ok) throw new Error(`${path} ${res.status}`);
+  return res.json();
+}
+
+async function loadCore() {
+  const [meta, tours, players] = await Promise.all([
+    getJSON('data/meta.json'),
+    getJSON('data/tournaments.json'),
+    getJSON('data/players.json'),
+  ]);
+  DATA.meta = meta;
+  DATA.tournaments = tours;
+  DATA.players = players;
+  DATA.tIndex = {};
+  tours.forEach((t) => { DATA.tIndex[t.id] = t; });
+  computeNameCounts();
+  const when = (meta.updatedAt || '').replace('T', ' ').slice(0, 16);
+  $('#syncline').textContent =
+    `전산망 동기화 ${when} · 대회 ${meta.counts.tournaments} · 경기 ${meta.counts.matches.toLocaleString()}`;
+}
+
+async function getDetail(idx) {
+  if (!idx) return null;
+  if (DATA.details[idx]) return DATA.details[idx];
+  if (DATA.detailPending[idx]) return DATA.detailPending[idx];
+  const p = getJSON(`data/player/${idx}.json`)
+    .then((d) => { DATA.details[idx] = d; return d; })
+    .catch(() => { DATA.details[idx] = null; return null; })
+    .finally(() => { delete DATA.detailPending[idx]; });
+  DATA.detailPending[idx] = p;
+  return p;
+}
+
+async function getBracket(gid) {
+  if (DATA.brackets[gid]) return DATA.brackets[gid];
+  try {
+    const d = await getJSON(`data/matches/${gid}.json`);
+    DATA.brackets[gid] = d;
+    return d;
+  } catch (e) {
+    return null;
+  }
+}
+
+/* ---------------------------------------------------------------- helpers */
+const pIdx = (idx) => DATA.players[idx] || null;
+let NAME_COUNT = {};
+function computeNameCounts() {
+  const c = {};
+  for (const k in DATA.players) { const n = DATA.players[k] && DATA.players[k].n; if (n) c[n] = (c[n] || 0) + 1; }
+  NAME_COUNT = c;
+}
+const nameHint = (p) => (p && NAME_COUNT[p.n] > 1 && p.b ? ` · ${p.b}년생` : '');
+const pName = (idx) => (pIdx(idx) || {}).n || '';
+const pTeam = (idx) => (pIdx(idx) || {}).t || '';
+
+function searchPlayers(q, limit = 40) {
+  const key = q.trim().toLowerCase();
+  const list = [];
+  for (const idx in DATA.players) {
+    const p = DATA.players[idx];
+    if (!p || !p.n) continue;
+    if (key) {
+      const hay = (p.n + ' ' + (p.t || '') + ' ' + (p.lv || '') + ' ' + (p.div || '')).toLowerCase();
+      if (!hay.includes(key)) continue;
+    }
+    list.push(idx);
+  }
+  list.sort((x, y) => {
+    const a = DATA.players[x], b = DATA.players[y];
+    const ax = (a.det ? 1 : 0) + (a.rate || 0) / 100;
+    const bx = (b.det ? 1 : 0) + (b.rate || 0) / 100;
+    if (key) {
+      const ax2 = a.n.startsWith(key) ? 1 : 0, bx2 = b.n.startsWith(key) ? 1 : 0;
+      if (ax2 !== bx2) return bx2 - ax2;
+    }
+    return bx - ax;
+  });
+  return list.slice(0, limit);
+}
+
+function recText(p) {
+  if (!p) return '기록 없음';
+  if (p.w == null) return '전산망 기록 없음';
+  return `${p.w}승 ${p.l}패${p.rate != null ? ` (${p.rate}%)` : ''}`;
+}
+
+/* ---------------------------------------------------------------- rating */
+function smoothedRate(p) {
+  if (!p || p.w == null) return 0.5;
+  const g = p.w + p.l;
+  return (p.w + 10) / (g + 20);
+}
+function medalScore(p) {
+  if (!p) return 0;
+  return clamp(((p.g || 0) * 3 + (p.s || 0) * 2 + (p.bz || 0)) / 10, 0, 1);
+}
+function finishRate(p) {
+  const w = (p && p.wm && p.wm.w) || null;
+  if (!w) return 0.35;
+  const tot = (w['한판'] || 0) + (w['절반'] || 0) + (w['지도'] || 0) + (w['기타'] || 0);
+  if (!tot) return 0.35;
+  return (w['한판'] || 0) / tot;
+}
+/** 대진표용 간이 강도(0~1) */
+function strength(p) {
+  return 0.50 * smoothedRate(p) + 0.30 * medalScore(p) + 0.20 * finishRate(p);
+}
+function methodProfile(p) {
+  const w = (p && p.wm && p.wm.w) || { '한판': 0, '절반': 0, '지도': 0, '기타': 0 };
+  const tot = Object.values(w).reduce((a, b) => a + b, 0) || 1;
+  return {
+    ippon: (w['한판'] || 0) / tot,
+    waza: (w['절반'] || 0) / tot,
+    shido: (w['지도'] || 0) / tot,
+    etc: (w['기타'] || 0) / tot,
+    total: tot,
+  };
+}
+
+const MEDAL_W = { '금메달': 3, '은메달': 2, '동메달': 1 };
+function recency(dateStr, now = Date.now()) {
+  if (!dateStr) return 0.3;
+  const t = Date.parse(dateStr + 'T00:00:00+09:00');
+  if (isNaN(t)) return 0.3;
+  const days = (now - t) / 86400000;
+  if (days <= 180) return 1;
+  if (days <= 365) return 0.8;
+  if (days <= 730) return 0.55;
+  return 0.3;
+}
+
+function formScore(detail) {
+  if (!detail) return { norm: 0.35, pts: 0, medals: 0 };
+  let pts = 0, n = 0;
+  for (const m of (detail.med || [])) {
+    const w = MEDAL_W[m.r];
+    if (!w) continue;
+    const t = DATA.tIndex[m.g];
+    const date = t ? t.lastGameDay : '';
+    pts += w * recency(date);
+    n += 1;
+  }
+  // 최근 8강 이상 성적은 소폭 가산
+  for (const a of (detail.ach || [])) {
+    if (!MEDAL_W[a.r] && /8강|16강/.test(a.r || '')) pts += 0.15 * recency('');
+  }
+  return { norm: clamp(pts / 9, 0, 1), pts, medals: n };
+}
+
+function shidoRate(p) {
+  const l = (p && p.wm && p.wm.l) || null;
+  if (!l) return 0;
+  const tot = Object.values(l).reduce((a, b) => a + b, 0) || 1;
+  return (l['지도'] || 0) / tot; // 지도패 비중(위험도)
+}
+
+/* 기술 상성: 공격수의 득점 기술 분포 × 수비수의 실점 기술 분포 */
+function techOverlap(aWinList, bLossList) {
+  const aWin = {}, bLoss = {};
+  (aWinList || []).forEach(([t, n]) => { aWin[t] = (aWin[t] || 0) + n; });
+  (bLossList || []).forEach(([t, n]) => { bLoss[t] = (bLoss[t] || 0) + n; });
+  const aTot = Object.values(aWin).reduce((x, y) => x + y, 0) || 1;
+  const bTot = Object.values(bLoss).reduce((x, y) => x + y, 0) || 1;
+  let q = 0;
+  const hits = [];
+  for (const t in aWin) {
+    const s = (aWin[t] / aTot) * (bLoss[t] || 0) / bTot;
+    if (s > 0) { q += s; hits.push({ t, s, atk: aWin[t], def: bLoss[t] }); }
+  }
+  hits.sort((x, y) => y.s - x.s);
+  return { q: clamp(q * 2.6, 0, 1), hits: hits.slice(0, 2) };
+}
+
+/* ---------------------------------------------------------------- prediction */
+function predict(aIdx, bIdx, aDetail, bDetail) {
+  const a = pIdx(aIdx) || {}, b = pIdx(bIdx) || {};
+  const aD = aDetail || {}, bD = bDetail || {};
+  const aHas = !!(aDetail && aDetail.skills && aDetail.skills.win && aDetail.skills.win.length);
+  const bHas = !!(bDetail && bDetail.skills && bDetail.skills.win && bDetail.skills.win.length);
+
+  const comp = [];
+  // 1) 최근 입상 점수
+  const af = formScore(aDetail), bf = formScore(bDetail);
+  comp.push({
+    key: 'form', label: '최근 입상 점수', w: 0.28,
+    a: af.norm, b: bf.norm,
+    note: `금3·은2·동1점 × 최근성 가중 · ${af.medals}건 / ${bf.medals}건`,
+  });
+  // 2) 통산 전적
+  comp.push({
+    key: 'record', label: '통산 전적(보정 승률)', w: 0.15,
+    a: smoothedRate(a), b: smoothedRate(b),
+    note: `${recText(a)} / ${recText(b)}`,
+  });
+  // 3) 맞대결
+  const h2h = (aD.h2h && aD.h2h[bIdx]) || (bD.h2h && bD.h2h[aIdx]) || null;
+  let aw = 0, bw = 0;
+  if (h2h) { aw = h2h.w || 0; bw = h2h.l || 0; }
+  const meets = aw + bw;
+  const h2hA = meets ? (aw + 0.5) / (meets + 1) : 0.5;
+  comp.push({
+    key: 'h2h', label: '맞대결 전적', w: 0.20,
+    a: h2hA, b: 1 - h2hA, muted: !meets,
+    note: meets ? `${aw}승 ${bw}패 (${meets}경기)` : '맞대결 기록 없음',
+  });
+  // 4) 승리 방식
+  const am = methodProfile(a), bm = methodProfile(b);
+  comp.push({
+    key: 'finish', label: '한판 결정력(승리 방식)', w: 0.10,
+    a: am.ippon, b: bm.ippon,
+    note: `한판 ${Math.round(am.ippon * 100)}% · 절반 ${Math.round(am.waza * 100)}% · 지도 ${Math.round(am.shido * 100)}% / ` +
+      `한판 ${Math.round(bm.ippon * 100)}% · 절반 ${Math.round(bm.waza * 100)}% · 지도 ${Math.round(bm.shido * 100)}%`,
+  });
+  // 5) 기술 상성
+  const ovA = techOverlap(aD.skills?.win, bD.skills?.loss);
+  const ovB = techOverlap(bD.skills?.win, aD.skills?.loss);
+  const sumQ = ovA.q + ovB.q || 1;
+  const techA = ovA.q / sumQ, techB = ovB.q / sumQ;
+  comp.push({
+    key: 'tech', label: '기술 상성', w: 0.27,
+    a: techA, b: techB, muted: !(aHas && bHas),
+    note: (aHas && bHas)
+      ? `A 주특기 → B 약점 적중 ${Math.round(ovA.q * 100)} · B 주특기 → A 약점 적중 ${Math.round(ovB.q * 100)}`
+      : '기술 데이터 부족(일부 선수 기록 없음)',
+  });
+
+  let D = 0;
+  comp.forEach((c) => { c.diff = c.a - c.b; c.contrib = c.w * c.diff; D += c.contrib; });
+  const k = 5.2;
+  let pA = logistic(k * D);
+  if (!aHas && !bHas) pA = 0.5 + (pA - 0.5) * 0.6;
+  pA = clamp(pA, 0.03, 0.97);
+  return { comp, pA, pB: 1 - pA, D, h2h: { aw, bw, meets, list: h2h?.m || [] }, ovA, ovB, aHas, bHas };
+}
+
+/* ---------------------------------------------------------------- tab switching */
+function setTab(name) {
+  state.tab = name;
+  $$('.tabbtn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  $$('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (name === 'bracket') renderBracketTab();
+  if (name === 'db') renderDb();
+}
+
+/* ---------------------------------------------------------------- matchup UI */
+function quickTargets() {
+  const out = [];
+  for (const idx in DATA.players) {
+    const p = DATA.players[idx];
+    if (p && p.t && p.t.includes('도개중')) out.push({ idx, tag: '도개중' });
+  }
+  out.sort((x, y) => (DATA.players[y.idx].rate || 0) - (DATA.players[x.idx].rate || 0));
+  const feat = DATA.meta && DATA.meta.featured;
+  const add = [];
+  if (feat) {
+    const t = DATA.tIndex[feat];
+    if (t) {
+      for (const dv of t.divisions) for (const lv of dv.levels) {
+        if (lv.name === '-55kg') add.push({ lv, dv });
+      }
+    }
+  }
+  return { dogae: out.slice(0, 3), feat };
+}
+
+function renderQuickRow() {
+  const row = $('#quickRow');
+  row.innerHTML = '';
+  const { dogae } = quickTargets();
+  dogae.forEach((x) => {
+    const p = DATA.players[x.idx];
+    const c = el('button', 'chip', `<span class="dot"></span>${esc(p.n)} <span style="color:#63748f">${esc(p.lv || '')}</span>`);
+    c.onclick = () => assignPlayer(state.pickSide, x.idx);
+    row.appendChild(c);
+  });
+  // 현재 대회 주요 참가자(최근 경기 승자) 3명
+  const feat = DATA.meta && DATA.meta.featured;
+  if (feat) {
+    const t = DATA.tIndex[feat];
+    if (t) {
+      const names = [];
+      for (const dv of t.divisions) for (const lv of dv.levels) {
+        if (lv.matches > 0 && names.length < 3) {
+          names.push({ dv, lv });
+        }
+      }
+      names.forEach(({ lv }) => {
+        const c = el('button', 'chip', `<span class="dot"></span>${esc(lv.name)} 대진표`);
+        c.onclick = async () => {
+          await openBracket(feat, lv.code);
+          setTab('bracket');
+        };
+        row.appendChild(c);
+      });
+    }
+  }
+}
+
+function pickLabel(idx) {
+  const p = pIdx(idx) || {};
+  const bits = [p.t || '', p.div || '', p.lv || ''].filter(Boolean);
+  return bits.join(' · ');
+}
+
+function refreshPickCard(side) {
+  const idx = side === 'A' ? state.A : state.B;
+  const nameEl = side === 'A' ? $('#pickAName') : $('#pickBName');
+  const metaEl = side === 'A' ? $('#pickAMeta') : $('#pickBMeta');
+  const btn = side === 'A' ? $('#pickA') : $('#pickB');
+  if (!idx) {
+    nameEl.textContent = '선수를 선택하세요';
+    metaEl.textContent = '이름·소속·체급 검색';
+    btn.classList.add('empty');
+    return;
+  }
+  const p = pIdx(idx) || {};
+  nameEl.textContent = p.n || idx;
+  metaEl.textContent = `${[p.t || '', p.lv || ''].filter(Boolean).join(' · ')} · ${recText(p)}`;
+  btn.classList.remove('empty');
+}
+
+function assignPlayer(side, idx) {
+  if (!idx) return;
+  if (side === 'A') state.A = idx; else state.B = idx;
+  if (state.A && state.B && state.A === state.B) {
+    toast('같은 선수입니다. 상대를 다시 골라 주세요.');
+    if (side === 'A') state.A = null; else state.B = null;
+  }
+  refreshPickCard('A'); refreshPickCard('B');
+  runMatchup();
+}
+
+async function runMatchup() {
+  const body = $('#matchupBody'), empty = $('#matchupEmpty');
+  if (!state.A || !state.B) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
+  body.classList.remove('hidden'); empty.classList.add('hidden');
+  body.style.opacity = '.45';
+  const [aD, bD] = await Promise.all([getDetail(state.A), getDetail(state.B)]);
+  body.style.opacity = '';
+  const r = predict(state.A, state.B, aD, bD);
+  const A = pIdx(state.A) || {}, B = pIdx(state.B) || {};
+
+  $('#gA').textContent = `A · ${A.n || ''}`;
+  $('#gB').textContent = `${B.n || ''} · B`;
+  $('#pctA').textContent = `${Math.round(r.pA * 100)}%`;
+  $('#pctB').textContent = `${Math.round(r.pB * 100)}%`;
+  $('#gaugeA').style.width = `${r.pA * 100}%`;
+  $('#gaugeB').style.width = `${r.pB * 100}%`;
+  const winner = r.pA >= r.pB ? A : B;
+  const winP = Math.max(r.pA, r.pB);
+  const loser = r.pA >= r.pB ? B : A;
+  const gap = Math.abs(r.pA - r.pB);
+  const grade = gap > 0.28 ? '우세' : gap > 0.12 ? '근소 우세' : '접전';
+  $('#verdictLine').innerHTML = `<span class="w">${esc(winner.n || '')}</span> 승리 예상 <span style="color:#63748f">·</span> ${grade} (${Math.round(winP * 100)}%)`;
+  $('#verdictSub').textContent = `${A.n} ${recText(A)} vs ${B.n} ${recText(B)} · 전산망 기록 기준`;
+
+  // breakdown
+  const bd = $('#breakdown');
+  bd.innerHTML = '';
+  r.comp.forEach((c) => {
+    const row = el('div', 'bd-row');
+    const d = c.contrib * 100;
+    const cls = d > 0.4 ? 'pos' : d < -0.4 ? 'neg' : 'zero';
+    row.innerHTML = `
+      <div class="bd-top">
+        <span class="lbl">${esc(c.label)} <span style="color:#3d4f6b">가중 ${Math.round(c.w * 100)}%</span></span>
+        <span class="delta ${cls}">${d > 0 ? 'A +' : d < 0 ? 'B +' : '±'}${Math.abs(d).toFixed(1)}점</span>
+      </div>
+      <div class="bd-bars">
+        <div class="bd-bar a"><i style="width:${c.a * 100}%"></i></div>
+        <div class="bd-bar b"><i style="width:${c.b * 100}%"></i></div>
+      </div>
+      <div class="bd-note">${esc(c.note)}</div>`;
+    bd.appendChild(row);
+  });
+
+  const totalD = r.comp.reduce((s2, c) => s2 + c.contrib, 0) * 100;
+  bd.appendChild(el('div', 'bd-note',
+    `가중 합계 ${totalD >= 0 ? 'A ' : 'B '}${Math.abs(totalD).toFixed(1)}점 → 승률 ${Math.round(r.pA * 100)}% (로지스틱 변환)`));
+
+  // skills
+  renderTech(aD, bD, A, B, r);
+
+  // h2h
+  const hb = $('#h2hBody');
+  hb.innerHTML = '';
+  if (r.h2h.meets) {
+    hb.appendChild(el('div', 'h2h-score',
+      `<span class="a">${r.h2h.aw}</span><small>승</small><span style="color:#3d4f6b">:</span>` +
+      `<small>승</small><span class="b">${r.h2h.bw}</span>`));
+    r.h2h.list.forEach((m) => {
+      const win = m.w === state.A ? A.n : B.n;
+      hb.appendChild(el('div', 'h2h-line',
+        `<span class="d">${esc((m.d || '').slice(2))}</span>` +
+        `<span class="who ${m.w === state.A ? 'win' : ''}">${esc(win)}</span>` +
+        `<span style="color:#4b5d7a;font-size:10.5px">${esc(m.r || '')} ${esc(m.m || '')}</span>` +
+        `<span class="mth">${esc(shortT(m.t))}</span>`));
+    });
+  } else {
+    hb.appendChild(el('p', 'none-txt', '전산망에 두 선수의 맞대결 기록이 없습니다.'));
+  }
+
+  renderRecent('A', aD, A);
+  renderRecent('B', bD, B);
+  window.__lastPred = r;
+}
+
+function renderTech(aD, bD, A, B, r) {
+  const cols = $('#techCols');
+  cols.innerHTML = '';
+  const aWin = (aD?.skills?.win || []).slice(0, 5);
+  const bLoss = (bD?.skills?.loss || []).slice(0, 5);
+  const bWin = (bD?.skills?.win || []).slice(0, 5);
+  const aLoss = (aD?.skills?.loss || []).slice(0, 5);
+
+  const maxOf = (arr) => Math.max(1, ...arr.map((x) => x[1]));
+  function col(title, who, cls, rows, color) {
+    const wrap = el('div', `tech-col ${cls}`);
+    wrap.appendChild(el('h4', '', `<span class="who">${esc(who)}</span><span class="ttl">${esc(title)}</span>`));
+    if (!rows.length) {
+      wrap.appendChild(el('p', 'tech-empty', '전산망 기술 기록 없음'));
+      return wrap;
+    }
+    const mx = maxOf(rows);
+    rows.forEach(([t, n]) => {
+      const line = el('div', 'tech-line');
+      line.innerHTML = `<span class="tname">${esc(t)}</span><span class="tn">${n}</span>` +
+        `<span class="tbar"><i style="width:${Math.round(n / mx * 100)}%;background:${color}"></i></span>`;
+      wrap.appendChild(line);
+    });
+    return wrap;
+  }
+  cols.appendChild(col('득점 Top5', A.n || '', 'a', aWin, 'linear-gradient(90deg,#0369a1,#38bdf8)'));
+  cols.appendChild(col('실점 취약 Top5', B.n || '', 'b', bLoss, 'linear-gradient(90deg,#9f1239,#fb7185)'));
+
+  // 교차 분석: A의 실점 취약 / B의 득점
+  const cross = el('div', 'tech-cross');
+  cross.appendChild(el('h4', 'cross-h', '교차 분석 — 상대가 노릴 곳'));
+  const sub = el('div', 'tech-cols');
+  sub.appendChild(col('실점 취약 Top5', A.n || '', 'b', aLoss, 'linear-gradient(90deg,#9f1239,#fb7185)'));
+  sub.appendChild(col('득점 Top5', B.n || '', 'a', bWin, 'linear-gradient(90deg,#0369a1,#38bdf8)'));
+  cross.appendChild(sub);
+  cols.appendChild(cross);
+
+  const tm = $('#techMatch');
+  const hits = [...r.ovA.hits.map((h) => ({ ...h, side: 'A' })), ...r.ovB.hits.map((h) => ({ ...h, side: 'B' }))]
+    .sort((x, y) => y.s - x.s).slice(0, 3);
+  if (!hits.length) {
+    tm.innerHTML = '<span class="tech-empty">두 선수의 기술 데이터가 겹치지 않아 상성 점수를 중립으로 계산했습니다.</span>';
+    return;
+  }
+  tm.innerHTML = '기술 상성: ' + hits.map((h) => {
+    const atk = h.side === 'A' ? (A.n || 'A') : (B.n || 'B');
+    const def = h.side === 'A' ? (B.n || 'B') : (A.n || 'A');
+    return `<b>${esc(atk)}의 ${esc(h.t)}</b> → ${esc(def)} 실점 ${h.def}회`;
+  }).join(' · ');
+}
+
+function renderRecent(side, detail, p) {
+  const box = side === 'A' ? $('#recentA') : $('#recentB');
+  const nm = side === 'A' ? $('#recentAName') : $('#recentBName');
+  nm.textContent = p.n || '';
+  box.innerHTML = '';
+  const rows = ((detail && detail.ach) || []).slice(0, 6);
+  if (!rows.length) {
+    box.appendChild(el('p', 'none-txt', '전산망 대회 성적 기록이 없습니다.'));
+    return;
+  }
+  rows.forEach((a) => {
+    const cls = a.r === '금메달' ? 'r-gold' : a.r === '은메달' ? 'r-silver' : a.r === '동메달' ? 'r-bronze' : '';
+    box.appendChild(el('div', 'rec-item',
+      `<span class="y">${esc(a.y || '')}</span> <span class="r ${cls}">${esc(a.r || '')}</span> ` +
+      `${esc(a.l || '')}<br><span style="color:#7d8fa9">${esc(shortT(a.n, 26))}</span>`));
+  });
+}
+
+/* picker sheet */
+function openPicker(side) {
+  state.pickSide = side;
+  $('#pickerTitle').textContent = side === 'A' ? '선수 A 선택' : '선수 B 선택';
+  $('#pickerInput').value = '';
+  state.pickerQuery = '';
+  renderPickerResults('');
+  $('#pickerOverlay').classList.remove('hidden');
+  setTimeout(() => $('#pickerInput').focus(), 60);
+}
+function closePicker() { $('#pickerOverlay').classList.add('hidden'); }
+
+function renderPickerResults(q) {
+  const box = $('#pickerResults');
+  box.innerHTML = '';
+  let list = searchPlayers(q, 40);
+  if (!q.trim()) {
+    // 기본: 도개중 + 현재 대회 -55kg + 상세 기록 보유 선수
+    const dogae = list.filter((i) => (DATA.players[i].t || '').includes('도개중'));
+    const rest = list.filter((i) => !dogae.includes(i)).slice(0, 18);
+    list = [...dogae, ...rest];
+  }
+  if (!list.length) {
+    box.appendChild(el('p', 'none-txt', '검색 결과가 없습니다. 수집된 대회 출전 선수만 조회됩니다.'));
+    return;
+  }
+  list.forEach((idx) => {
+    const p = DATA.players[idx];
+    const b = el('button', 'pk',
+      `<span class="nm">${esc(p.n)}</span>` +
+      `<span class="mt">${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</span>` +
+      (p.t && p.t.includes('도개중') ? '<span class="tag">도개중</span>' : '') +
+      `<span class="rr">${p.w == null ? '기록없음' : `${p.w}승${p.l}`}</span>`);
+    b.onclick = () => { closePicker(); assignPlayer(state.pickSide, idx); };
+    box.appendChild(b);
+  });
+}
+
+/* ---------------------------------------------------------------- bracket */
+function renderBracketTab() {
+  const tsel = $('#selTournament');
+  if (!tsel.options.length) {
+    const withGames = DATA.tournaments.filter((t) => t.gameCount > 0);
+    withGames.forEach((t) => {
+      const o = document.createElement('option');
+      o.value = t.id;
+      o.textContent = `${t.name.slice(0, 34)} (${t.year})`;
+      tsel.appendChild(o);
+    });
+    tsel.value = DATA.meta.featured || (withGames[0] && withGames[0].id);
+    tsel.onchange = () => { state.gid = tsel.value; state.divisionIdx = 0; fillDivisions(); };
+  }
+  if (!state.gid) {
+    state.gid = DATA.meta.featured || (DATA.tournaments.find((t) => t.gameCount) || {}).id;
+    tsel.value = state.gid;
+  }
+  fillDivisions();
+}
+
+function fillDivisions() {
+  const t = DATA.tIndex[state.gid];
+  const dsel = $('#selDivision');
+  dsel.innerHTML = '';
+  if (!t) return;
+  t.divisions.forEach((dv, i) => {
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = dv.name;
+    dsel.appendChild(o);
+  });
+  state.divisionIdx = Math.min(state.divisionIdx, t.divisions.length - 1);
+  dsel.value = String(state.divisionIdx);
+  dsel.onchange = () => { state.divisionIdx = Number(dsel.value); fillLevels(); };
+  fillLevels();
+}
+
+function fillLevels() {
+  const t = DATA.tIndex[state.gid];
+  const lsel = $('#selLevel');
+  lsel.innerHTML = '';
+  if (!t) return;
+  const dv = t.divisions[state.divisionIdx];
+  if (!dv) return;
+  dv.levels.forEach((lv) => {
+    const o = document.createElement('option');
+    o.value = lv.code;
+    o.textContent = `${lv.name} (${lv.players}명${lv.matches ? `·${lv.matches}경기` : ''})`;
+    lsel.appendChild(o);
+  });
+  if (state.levelCode && dv.levels.some((l) => l.code === state.levelCode)) {
+    lsel.value = state.levelCode;
+  } else {
+    // 기본 체급: -55kg(도개중 이유찬 체급) → 없으면 경기가 가장 많은 체급
+    const pref = dv.levels.find((l) => l.name === '-55kg' && l.matches > 0)
+      || dv.levels.slice().sort((a, b) => b.matches - a.matches)[0];
+    state.levelCode = pref && pref.code;
+    if (state.levelCode) lsel.value = state.levelCode;
+  }
+  lsel.onchange = () => { state.levelCode = lsel.value; drawBracket(); };
+  drawBracket();
+}
+
+async function openBracket(gid, levelCode) {
+  state.gid = gid;
+  state.levelCode = levelCode;
+  const t = DATA.tIndex[gid];
+  if (t) {
+    const di = t.divisions.findIndex((d) => d.levels.some((l) => l.code === levelCode));
+    if (di >= 0) state.divisionIdx = di;
+  }
+  $('#selTournament').value = gid;
+  renderBracketTab();
+}
+
+async function drawBracket() {
+  const t = DATA.tIndex[state.gid];
+  const body = $('#bracketBody'), empty = $('#bracketEmpty');
+  if (!t || !state.levelCode) return;
+  const dv = t.divisions[state.divisionIdx];
+  const lvMeta = dv && dv.levels.find((l) => l.code === state.levelCode);
+  $('#levelInfo').innerHTML = lvMeta
+    ? `<span>참가 <b>${lvMeta.players}</b>명</span><span>경기 <b>${lvMeta.matches}</b>건</span><span>${lvMeta.completed ? '<b style="color:#34d399">대회 종료</b>' : '진행/대기'}</span>`
+    : '';
+
+  if (!lvMeta || lvMeta.matches === 0) {
+    body.classList.add('hidden'); empty.classList.remove('hidden');
+    $('#bracketEmptyDesc').textContent =
+      `전산망에 이 체급 참가 ${lvMeta ? lvMeta.players : '?'}명이 등록되어 있지만 아직 경기 편성이 올라오지 않았습니다. 경기가 시작되면 자동으로 표시됩니다.`;
+    return;
+  }
+  const data = await getBracket(state.gid);
+  if (!data) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
+  const div = data.divisions.find((d) => d.code === dv.code);
+  const level = div && div.levels.find((l) => l.levelCode === state.levelCode);
+  if (!level) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
+  body.classList.remove('hidden'); empty.classList.add('hidden');
+  renderBracket(level);
+}
+
+function buildTree(level) {
+  const R = level.rounds;
+  const slots = [];
+  for (let r = 1; r <= R; r++) slots.push(new Array(level.bracketSize >> r).fill(null));
+  const put = (r, i, side, val) => {
+    const arr = slots[r - 1];
+    if (!arr || i < 0 || i >= arr.length) return;
+    if (!arr[i]) arr[i] = { left: null, right: null, actual: null };
+    arr[i][side] = val;
+  };
+  for (const m of level.matches) {
+    const r = clamp(m.round, 1, R);
+    const i = clamp(m.matchIndex, 0, slots[r - 1].length - 1);
+    if (!slots[r - 1][i]) slots[r - 1][i] = { left: null, right: null, actual: null };
+    slots[r - 1][i].actual = m;
+    slots[r - 1][i].left = m.left.idx || null;
+    slots[r - 1][i].right = m.right.idx || null;
+    slots[r - 1][i].leftName = m.left.name;
+    slots[r - 1][i].rightName = m.right.name;
+  }
+  // 결과 전파 + 예측
+  for (let r = 1; r <= R; r++) {
+    for (let i = 0; i < slots[r - 1].length; i++) {
+      const s = slots[r - 1][i] || { left: null, right: null, actual: null };
+      slots[r - 1][i] = s;
+      let winnerIdx = null;
+      if (s.actual && s.actual.winner) {
+        winnerIdx = s.actual.winner === 'L' ? s.left : s.right;
+        s.pred = { decided: true, actual: true, p: null };
+      } else if (s.left && s.right) {
+        const pa = pIdx(s.left), pb = pIdx(s.right);
+        const p = logistic(3.4 * (strength(pa) - strength(pb)));
+        winnerIdx = p >= 0.5 ? s.left : s.right;
+        s.pred = { decided: false, actual: false, p, pA: p };
+      } else if (s.left || s.right) {
+        winnerIdx = s.left || s.right;
+        s.pred = { decided: true, actual: false, bye: true };
+      } else {
+        s.pred = { decided: false, empty: true };
+      }
+      s.winner = winnerIdx;
+      if (r < R && winnerIdx) {
+        const nr = r + 1, ni = i >> 1, side = i % 2 === 0 ? 'left' : 'right';
+        if (!slots[nr - 1][ni]) slots[nr - 1][ni] = { left: null, right: null, actual: null };
+        const target = slots[nr - 1][ni];
+        const already = target.actual && target[side];
+        if (!already && !target[side]) target[side] = winnerIdx;
+      }
+    }
+  }
+  return slots;
+}
+
+function renderBracket(level) {
+  const slots = buildTree(level);
+  const wrap = $('#bracket');
+  wrap.innerHTML = '';
+  const R = level.rounds;
+  for (let r = 1; r <= R; r++) {
+    const arr = slots[r - 1];
+    const shown = arr.map((s, i) => ({ s, i })).filter(({ s }) => s.actual || s.left || s.right);
+    if (!shown.length) continue;
+    const col = el('div', 'round-col');
+    const done = level.matches.filter((m) => m.round === r && m.winner).length;
+    const byes = arr.length - shown.length;
+    col.appendChild(el('div', 'round-head',
+      `<span>${esc(level.roundNames[r - 1] || (r + '회전'))}</span>` +
+      `<small>${done}/${arr.length}${byes ? ` · 부전 ${byes}` : ''}</small>`));
+    shown.forEach(({ s, i }) => {
+      const m = s.actual;
+      const isActual = !!m;
+      const card = el('div', `match ${isActual ? 'done' : ''}`);
+      const nameOf = (idx, fallback) => idx ? (pName(idx) || fallback || idx) : null;
+      const teamOf = (idx) => idx ? (pTeam(idx) || '') : '';
+      const wonL = s.actual ? m.winner === 'L' : (s.winner && s.winner === s.left);
+      const wonR = s.actual ? m.winner === 'R' : (s.winner && s.winner === s.right);
+
+      const rowHTML = (idx, fallback, side) => {
+        const nm = nameOf(idx, fallback);
+        const won = side === 'L' ? wonL : wonR;
+        if (!nm) return `<div class="mrow"><span class="seed">–</span><span class="empty-side">${isActual ? '부전/미정' : '미정'}</span></div>`;
+        const sc = m ? (side === 'L' ? m.left.jumsu : m.right.jumsu) : '';
+        const res = m ? (side === 'L' ? m.left.result : m.right.result) : '';
+        return `<div class="mrow ${won ? 'win' : (isActual && m.winner ? 'lose' : '')}">` +
+          `<span class="seed">${m ? (side === 'L' ? m.left.num || '' : m.right.num || '') : ''}</span>` +
+          `<span class="nm">${esc(nm)}</span>` +
+          `${res ? `<span class="sc">${esc(String(res).replace('승', ''))}</span>` : (sc ? `<span class="sc">${esc(sc)}</span>` : '')}` +
+          `<span class="tm">${esc(teamOf(idx))}</span></div>`;
+      };
+
+      let predBadge = '';
+      if (s.pred && s.pred.p != null) {
+        const pw = Math.round(Math.max(s.pred.p, 1 - s.pred.p) * 100);
+        const who = s.pred.p >= 0.5 ? s.left : s.right;
+        predBadge = `<span class="pred live">예측 ${esc(pName(who) || '')} ${pw}%</span>`;
+      } else if (s.pred && s.pred.bye) predBadge = '<span class="pred">부전 진출</span>';
+      else if (isActual && m.winner) predBadge = '<span class="pred act">전산망 확정</span>';
+
+      card.innerHTML = rowHTML(s.left, m ? m.left.name : '', 'L') + rowHTML(s.right, m ? m.right.name : '', 'R') +
+        (predBadge ? `<div class="mfoot">${predBadge}</div>` : '');
+      if (s.left && s.right) {
+        card.onclick = async () => {
+          state.A = s.left; state.B = s.right;
+          refreshPickCard('A'); refreshPickCard('B');
+          setTab('matchup');
+          await runMatchup();
+        };
+      }
+      col.appendChild(card);
+    });
+    wrap.appendChild(col);
+  }
+  renderMedals(level, slots);
+}
+
+function renderMedals(level, slots) {
+  const row = $('#medalRow');
+  row.innerHTML = '';
+  const R = level.rounds;
+  let medals = null;
+  if (level.completed && level.medals && level.medals.gold) {
+    medals = {
+      gold: level.medals.gold,
+      silver: level.medals.silver,
+      bronze: level.medals.bronze || [],
+      actual: true,
+    };
+  } else {
+    const final = slots[R - 1][0];
+    const semis = slots[R - 2] || [];
+    const g = final && final.winner;
+    const sv = final && (final.winner && (final.winner === final.left ? final.right : final.left));
+    const br = semis.map((s) => (s.winner ? (s.winner === s.left ? s.right : s.left) : null)).filter(Boolean);
+    medals = {
+      gold: g ? { idx: g, name: pName(g) } : null,
+      silver: sv ? { idx: sv, name: pName(sv) } : null,
+      bronze: br.map((b) => ({ idx: b, name: pName(b) })),
+      actual: false,
+    };
+  }
+  const chip = (icon, label, person) => {
+    const c = el('div', 'medal-chip');
+    c.innerHTML = `<div class="m">${icon}</div><div class="nm">${esc(person ? (pName(person.idx) || person.name || '') : '미정')}</div>` +
+      `<div class="tm">${esc(person && person.idx ? (pTeam(person.idx) || '') : label)}</div>`;
+    return c;
+  };
+  row.appendChild(chip('🥇', '금', medals.gold));
+  row.appendChild(chip('🥈', '은', medals.silver));
+  row.appendChild(chip('🥉', '동', medals.bronze[0]));
+  row.appendChild(chip('🥉', '동', medals.bronze[1]));
+  $('#medalBasis').textContent = medals.actual ? '전산망 확정 결과' : '대진 시뮬레이션';
+}
+
+/* ---------------------------------------------------------------- player DB */
+function renderDb() {
+  const filters = $('#dbFilters');
+  if (!filters.dataset.ready) {
+    const opts = [['all', '전체'], ['dogae', '도개중'], ['21001', '남자중학부'], ['31001', '남자고등부'], ['memo', '내 메모']];
+    opts.forEach(([k, label]) => {
+      const c = el('button', 'chip' + (state.dbFilter === k ? ' on' : ''), label);
+      c.dataset.k = k;
+      c.onclick = () => {
+        state.dbFilter = k;
+        $$('#dbFilters .chip').forEach((x) => x.classList.toggle('on', x.dataset.k === k));
+        renderDbList();
+      };
+      filters.appendChild(c);
+    });
+    filters.dataset.ready = '1';
+  }
+  renderDbList();
+}
+
+function memoOf(idx) {
+  try { return JSON.parse(localStorage.getItem('judo.memo.' + idx) || 'null'); } catch (e) { return null; }
+}
+function saveMemo(idx, obj) { localStorage.setItem('judo.memo.' + idx, JSON.stringify(obj)); }
+
+function renderDbList() {
+  const list = $('#dbList');
+  $('#dbDetail').classList.add('hidden');
+  list.classList.remove('hidden');
+  list.innerHTML = '';
+  let ids;
+  const q = state.dbQuery.trim().toLowerCase();
+  if (state.dbFilter === 'memo') {
+    ids = Object.keys(localStorage)
+      .filter((k) => k.startsWith('judo.memo.'))
+      .map((k) => k.slice(10))
+      .filter((i) => DATA.players[i]);
+  } else {
+    ids = Object.keys(DATA.players).filter((i) => {
+      const p = DATA.players[i];
+      if (!p || !p.n) return false;
+      if (state.dbFilter === 'dogae' && !(p.t || '').includes('도개중')) return false;
+      if ((state.dbFilter === '21001' || state.dbFilter === '31001') && p.tg !== state.dbFilter) return false;
+      if (q) {
+        const hay = (p.n + ' ' + (p.t || '') + ' ' + (p.lv || '')).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    ids.sort((x, y) => {
+      const a = DATA.players[x], b = DATA.players[y];
+      return (b.det ? 1 : 0) - (a.det ? 1 : 0) || (b.rate || 0) - (a.rate || 0);
+    });
+    ids = ids.slice(0, 60);
+  }
+  if (!ids.length) {
+    list.appendChild(el('p', 'none-txt', state.dbFilter === 'memo'
+      ? '저장된 메모가 없습니다. 선수를 열어 잡기·현장 메모를 남겨 보세요.'
+      : '조건에 맞는 선수가 없습니다.'));
+    return;
+  }
+  ids.forEach((idx) => {
+    const p = DATA.players[idx];
+    const m = memoOf(idx);
+    const row = el('div', 'p-row');
+    row.innerHTML = `<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
+      <div class="info"><div class="n">${esc(p.n)} ${m ? '<span style="font-size:10px;color:#f6c445">✎메모</span>' : ''}
+      ${m && m.grip ? `<span style="font-size:10px;color:#38bdf8">${m.grip === 'right' ? '우잡기' : '좌잡기'}</span>` : ''}</div>
+      <div class="m">${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
+      <div class="rec"><div class="r">${p.w == null ? '—' : `${p.w}승${p.l}패`}</div>
+      <div class="s">${p.rate != null ? `승률 ${p.rate}%` : '기록 없음'}</div></div>`;
+    row.onclick = () => openPlayer(idx);
+    list.appendChild(row);
+  });
+}
+
+async function openPlayer(idx) {
+  const box = $('#dbDetail');
+  const list = $('#dbList');
+  list.classList.add('hidden');
+  box.classList.remove('hidden');
+  const p = DATA.players[idx] || {};
+  const d = await getDetail(idx);
+  const m = memoOf(idx) || { grip: '', note: '' };
+  box.innerHTML = '';
+
+  const back = el('button', 'btn sec', '← 목록');
+  back.style.width = 'fit-content';
+  back.onclick = () => { box.classList.add('hidden'); list.classList.remove('hidden'); renderDbList(); };
+  box.appendChild(back);
+
+  const head = el('div', 'card detail-head');
+  head.innerHTML = `<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
+    <div><h2>${esc(p.n)}</h2><p>${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${p.b ? ` · ${p.b}년생` : ''}</p></div>`;
+  box.appendChild(head);
+
+  const stats = el('div', 'card');
+  const w = p.w, l = p.l;
+  const mp = methodProfile(p);
+  stats.innerHTML = `<div class="stat-grid">
+    <div class="stat"><div class="v">${w == null ? '—' : w}</div><div class="k">승</div></div>
+    <div class="stat"><div class="v">${l == null ? '—' : l}</div><div class="k">패</div></div>
+    <div class="stat"><div class="v">${p.rate == null ? '—' : p.rate + '%'}</div><div class="k">승률</div></div>
+    <div class="stat"><div class="v">${Math.round(mp.ippon * 100)}%</div><div class="k">한판승 비중</div></div>
+  </div>
+  <div class="bd-note" style="margin-top:8px">입상 ${(p.g || 0)}금 ${(p.s || 0)}은 ${(p.bz || 0)}동 (전산망 2023~ 기록)</div>`;
+  box.appendChild(stats);
+
+  if (d && d.skills && (d.skills.win.length || d.skills.loss.length)) {
+    const sk = el('div', 'card');
+    sk.innerHTML = '<h2 class="card-h">기술별 득실점 <span class="hint">iSkillResult</span></h2>';
+    const mk = (rows, cls, total) => {
+      const wrap = el('div', 'skill-bars');
+      const mx = Math.max(1, ...rows.map((r) => r[1]));
+      rows.slice(0, 8).forEach(([t, n]) => {
+        wrap.appendChild(el('div', `sb ${cls}`,
+          `<span class="t">${esc(t)}</span><span class="bar"><i style="width:${n / mx * 100}%"></i></span><span class="n">${n}</span>`));
+      });
+      if (!rows.length) wrap.appendChild(el('p', 'none-txt', '기록 없음'));
+      return wrap;
+    };
+    sk.appendChild(el('h3', 'mini-h sideA-t', `득점 ${d.skills.wt}회`));
+    sk.appendChild(mk(d.skills.win, 'win'));
+    const t2 = el('h3', 'mini-h sideB-t', `실점 ${d.skills.lt}회`);
+    t2.style.marginTop = '10px';
+    sk.appendChild(t2);
+    sk.appendChild(mk(d.skills.loss, 'loss'));
+    box.appendChild(sk);
+  } else {
+    const sk = el('div', 'card');
+    sk.innerHTML = '<h2 class="card-h">기술별 득실점</h2><p class="none-txt">전산망에 이 선수의 기술 기록이 없습니다(출전 기록 부족).</p>';
+    box.appendChild(sk);
+  }
+
+  const med = el('div', 'card');
+  med.innerHTML = '<h2 class="card-h">입상 이력 · 최근 성적</h2>';
+  const rows = (d && d.ach && d.ach.length ? d.ach : (d && d.med) || []).slice(0, 12);
+  if (!rows.length) med.innerHTML += '<p class="none-txt">입상 기록이 없습니다.</p>';
+  else {
+    const tbl = el('table', 'tbl');
+    rows.forEach((a) => {
+      const cls = a.r === '금메달' ? 'r-gold' : a.r === '은메달' ? 'r-silver' : a.r === '동메달' ? 'r-bronze' : '';
+      tbl.innerHTML += `<tr><td>${esc(a.y || '')}</td><td><span class="${cls}">${esc(a.r || '')}</span> ${esc(a.l || '')}</td><td>${esc((a.n || '').slice(0, 34))}</td></tr>`;
+    });
+    med.appendChild(tbl);
+  }
+  box.appendChild(med);
+
+  // memo
+  const memo = el('div', 'card memo-box');
+  memo.innerHTML = `<h2 class="card-h">내 메모 <span class="hint">이 기기에만 저장(localStorage)</span></h2>
+    <div class="memo-grip">
+      <button data-grip="right" class="${m.grip === 'right' ? 'on' : ''}">우잡기</button>
+      <button data-grip="left" class="${m.grip === 'left' ? 'on' : ''}">좌잡기</button>
+      <button data-grip="" class="${!m.grip ? 'on' : ''}">미정</button>
+    </div>
+    <textarea id="memoNote" placeholder="현장 메모 (예: 왼손 잡이, 발기술 약함, 3분 이후 지도 실수)">${esc(m.note || '')}</textarea>
+    <div class="memo-actions"><button class="btn" id="memoSave">저장</button><span class="memo-saved hidden" id="memoSaved">저장됨</span></div>`;
+  box.appendChild(memo);
+  let grip = m.grip || '';
+  memo.querySelectorAll('.memo-grip button').forEach((b) => {
+    b.onclick = () => {
+      grip = b.dataset.grip;
+      memo.querySelectorAll('.memo-grip button').forEach((x) => x.classList.toggle('on', x === b));
+    };
+  });
+  memo.querySelector('#memoSave').onclick = () => {
+    saveMemo(idx, { grip, note: memo.querySelector('#memoNote').value.trim(), at: new Date().toISOString() });
+    const s = memo.querySelector('#memoSaved');
+    s.classList.remove('hidden');
+    setTimeout(() => s.classList.add('hidden'), 1500);
+    toast('메모를 저장했습니다.');
+  };
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+/* ---------------------------------------------------------------- wiring */
+function bind() {
+  $$('.tabbtn').forEach((b) => { b.onclick = () => setTab(b.dataset.tab); });
+  $('#pickA').onclick = () => openPicker('A');
+  $('#pickB').onclick = () => openPicker('B');
+  $('#pickerClose').onclick = closePicker;
+  $('#pickerOverlay').onclick = (e) => { if (e.target.id === 'pickerOverlay') closePicker(); };
+  $('#pickerInput').addEventListener('input', (e) => renderPickerResults(e.target.value));
+  $('#dbSearch').addEventListener('input', (e) => { state.dbQuery = e.target.value; renderDbList(); });
+  $('#btnRefresh').onclick = async () => {
+    toast('전산망 데이터를 다시 불러옵니다…');
+    try {
+      localStorage.removeItem('judo.cacheAt');
+      await loadCore();
+      DATA.brackets = {};
+      toast('새로고침 완료');
+      if (state.gid) drawBracket();
+      runMatchup();
+    } catch (e) { toast('새로고침 실패 — 잠시 후 다시 시도해 주세요.'); }
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closePicker();
+  });
+}
+
+async function init() {
+  bind();
+  try {
+    await loadCore();
+  } catch (e) {
+    $('#syncline').textContent = '데이터 로드 실패 — 새로고침해 주세요';
+    toast('데이터 로드 실패: ' + e.message, 5000);
+    return;
+  }
+  renderQuickRow();
+  renderBracketTab();
+  renderDb();
+  // 기본 매치업: 도개중 상위 2명
+  const dogae = Object.keys(DATA.players)
+    .filter((i) => (DATA.players[i].t || '').includes('도개중') && DATA.players[i].det)
+    .sort((x, y) => (DATA.players[y].rate || 0) - (DATA.players[x].rate || 0));
+  if (dogae.length >= 2) {
+    state.A = dogae[0]; state.B = dogae[1];
+    refreshPickCard('A'); refreshPickCard('B');
+    runMatchup();
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+
+document.addEventListener('DOMContentLoaded', init);

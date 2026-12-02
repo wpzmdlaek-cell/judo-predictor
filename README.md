@@ -1,3 +1,83 @@
 # 🥋 유도 승자예측 (JUDO PREDICTOR)
 
-스포츠다이어리 유도 전산망 기록을 정적 JSON으로 모아 1:1 매치업 승률과 대진표 결승까지 예측하는 모바일 웹앱(PWA).
+스포츠다이어리 유도 전산망(`judo.sportsdiary.co.kr`)의 실제 기록을 정적 JSON으로 모아,
+**1:1 매치업 승률 예측**과 **대진표 자동 승자 예측(토너먼트 시뮬레이터)** 을 제공하는 모바일 웹앱(PWA)입니다.
+
+- 라이브: https://wpzmdlaek-cell.github.io/judo-predictor/
+- 데이터 출처: 스포츠다이어리 유도 전산망 (대회 대진표·경기결과·선수 전적·기술별 득실점)
+
+## 왜 정적 JSON인가
+
+전산망 API는 외부 브라우저에서 직접 호출하면 CORS로 막힙니다.
+그래서 **수집 스크립트(`scripts/sync_sportsdiary.py`) → JSON DB(`data/`) → GitHub Pages** 구조로 굽습니다.
+GitHub Actions(`.github/workflows/sync.yml`)가 6시간마다 자동으로 다시 수집해 커밋합니다.
+
+## 구조
+
+```
+index.html, app.css, app.js      앱 (프레임워크 없음, 오프라인 캐시)
+manifest.json, sw.js, icons/     PWA(홈 화면에 추가)
+data/meta.json                   동기화 시각, 현재 대회(featured), 건수
+data/tournaments.json            대회 색인 (종별·체급·경기 수)
+data/players.json                선수 색인(2,300여 명): 전적·입상 수·주특기·승리방식
+data/player/{PlayerIDX}.json     선수 상세: 기술별 득실점·입상 이력·맞대결
+data/matches/{GameTitleIDX}.json 대회별 대진표·경기 결과(라운드·슬롯·결과)
+scripts/sync_sportsdiary.py      수집기
+```
+
+## 수집 경로
+
+| 데이터 | 엔드포인트 |
+| --- | --- |
+| 대회 목록 | `POST /M_Player/Ajax/analysis-Search-MatchTitle.asp` |
+| 종별·체급 | `POST /ajax/judo_OS/Management/LevelInfo_sum_NowGame_day.ashx` |
+| 체급 정보(참가인원·RGameLevelidx) | `POST /ajax/judo_os/GGameLevelInfo.ashx` |
+| 대진표·경기결과 | `POST /ajax/judo_os/GGameResultList.ashx` |
+| 선수 프로필(출생·소속) | `POST /M_Player/Ajax/analysis-match-result.asp` |
+| 통산 전적 | `POST /M_Player/Ajax/analysis-match-result-total.asp` |
+| 대회별 성적 | `POST /M_Player/Ajax/analysis-match-result-gameresult.asp` |
+| 기술별 득실점(iSkillResult) | `POST /M_Player/Ajax/analysis-match-result-skillresult.asp` |
+| 입상 이력 | `POST /M_Player/Ajax/record-srch-winner.asp` |
+| 경기 기술 로그 | `POST /M_Player/Ajax/record-film-DetailScore-Sch.asp` |
+
+선수 ID는 16진 문자열로 인코딩해 보냅니다(`hexidx`).
+**동명이인 구분은 반드시 `PlayerIDX`(=UserIDX)로** 합니다 — 도개중 이유찬 `44065` / 도개고 이유찬 `22871`.
+
+## 예측 모델 (화면에 근거를 그대로 노출)
+
+1:1 매치업 — 가중 합 100%
+
+| 항목 | 가중치 | 계산 |
+| --- | --- | --- |
+| 최근 입상 점수 | 28% | 금3·은2·동1점 × 최근성 가중(6개월 1.0 → 2년 0.3) ÷ 9 |
+| 통산 전적 | 15% | (승+10)/(경기+20) 보정 승률 |
+| 맞대결 전적 | 20% | (승+0.5)/(경기+1), 기록 없으면 중립 |
+| 한판 결정력 | 10% | 승리 중 한판승 비율 |
+| 기술 상성 | 27% | A의 득점 기술 분포 × B의 실점 기술 분포(코사인 유사) |
+
+가중 합 `D`를 로지스틱 `1/(1+e^(-5.2D))`로 확률 변환하고, 항목별 기여도를 %p로 보여 줍니다.
+
+대진표 시뮬레이션은 선수 색인만으로 계산합니다:
+`0.50×보정승률 + 0.30×입상점수 + 0.20×한판승 비율` → 라운드별 승자를 전파해 결승·메달리스트를 도출합니다.
+실제 결과가 전산망에 있으면 그 결과를 우선하고 `전산망 확정` 뱃지를 답니다.
+
+## 수집 범위
+
+- 2025~2026 **전국 규모 엘리트 대회**(생활체육·시도 단위 제외) 46개, 경기 19,000여 건
+- 종별: 남자중학부 · 남자고등부 (체급 전체)
+- 선수 상세(기술·입상·맞대결): 현재 대회 출전자 + 최근 120일 입상자 + 도개중 선수
+
+## 로컬 실행
+
+```bash
+python3 -m http.server 8080      # 저장소 루트에서
+python3 scripts/sync_sportsdiary.py              # 증분 갱신
+python3 scripts/sync_sportsdiary.py --full       # 전체 재수집
+python3 scripts/sync_sportsdiary.py --skip-collect  # 선수 상세만 갱신
+```
+
+## 한계 (솔직하게)
+
+- 전산망에 **기술 기록이 없는 선수**는 "전산망 기록 없음"으로 표시하고, 상성·기술 항목은 중립 처리합니다.
+- 대진표는 전산망이 **경기를 편성한 시점**부터 보입니다. 편성 전 체급은 참가 인원만 표시됩니다.
+- 예측은 기록 기반 통계 모델이며 실제 경기 결과를 보장하지 않습니다.
