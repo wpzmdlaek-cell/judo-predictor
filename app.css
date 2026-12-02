@@ -558,3 +558,13 @@ select, input { font: inherit; color: inherit; }
 }
 .p-row .rank.r1 { font-size: 15px; }
 .p-row .rank.r2, .p-row .rank.r3 { font-size: 14px; }
+
+/* ---------- 확정 메달리스트 (v9) ---------- */
+.medal-sep { height: 1px; background: var(--line); margin: 12px 0 10px; }
+.medal-chip.pending { opacity: .55; border-style: dashed; }
+.medal-chip .hit, .medal-chip .miss {
+  display: inline-block; margin-top: 4px; font-size: 9px; font-weight: 800;
+  border-radius: 999px; padding: 1px 6px;
+}
+.medal-chip .hit { color: #86efac; background: rgba(52, 211, 153, .14); border: 1px solid rgba(52, 211, 153, .4); }
+.medal-chip .miss { color: #94a3b8; background: rgba(148, 163, 184, .1); border: 1px solid rgba(148, 163, 184, .25); }

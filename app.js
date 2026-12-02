@@ -1026,7 +1026,8 @@ async function drawBracketNow() {
   renderBracket(level);
 }
 
-function buildTree(level) {
+function buildTree(level, opts) {
+  const ignoreActual = !!(opts && opts.ignoreActual);
   const R = level.rounds;
   const slots = [];
   for (let r = 1; r <= R; r++) slots.push(new Array(level.bracketSize >> r).fill(null));
@@ -1040,7 +1041,8 @@ function buildTree(level) {
     const r = clamp(m.round, 1, R);
     const i = clamp(m.matchIndex, 0, slots[r - 1].length - 1);
     if (!slots[r - 1][i]) slots[r - 1][i] = { left: null, right: null, actual: null };
-    slots[r - 1][i].actual = m;
+    // ignoreActual: 결과를 무시하고 '대회 전 모델 예측'을 다시 돌리기 위한 모드
+    slots[r - 1][i].actual = ignoreActual ? null : m;
     slots[r - 1][i].left = m.left.idx || null;
     slots[r - 1][i].right = m.right.idx || null;
     slots[r - 1][i].leftName = m.left.name;
@@ -1154,7 +1156,7 @@ function renderBracket(level) {
     wrap.appendChild(col);
     BRACKET_COLS.push({ el: col, r });
   }
-  renderMedals(level, slots);
+  renderMedals(level);
   renderRoundNav(level);
 }
 
@@ -1223,42 +1225,109 @@ function updateBracketEdges() {
   });
 }
 
-function renderMedals(level, slots) {
-  const row = $('#medalRow');
-  row.innerHTML = '';
+/** 예상 메달 — 참가자 배치만 두고 경기 결과를 무시한 '대회 전 모델 예측' */
+function modelMedals(level) {
   const R = level.rounds;
-  let medals = null;
-  if (level.completed && level.medals && level.medals.gold) {
-    medals = {
-      gold: level.medals.gold,
-      silver: level.medals.silver,
-      bronze: level.medals.bronze || [],
-      actual: true,
-    };
-  } else {
-    const final = slots[R - 1][0];
-    const semis = slots[R - 2] || [];
-    const g = final && final.winner;
-    const sv = final && (final.winner && (final.winner === final.left ? final.right : final.left));
-    const br = semis.map((s) => (s.winner ? (s.winner === s.left ? s.right : s.left) : null)).filter(Boolean);
-    medals = {
-      gold: g ? { idx: g, name: pName(g) } : null,
-      silver: sv ? { idx: sv, name: pName(sv) } : null,
-      bronze: br.map((b) => ({ idx: b, name: pName(b) })),
-      actual: false,
-    };
+  const slots = buildTree(level, { ignoreActual: true });
+  const final = slots[R - 1] && slots[R - 1][0];
+  const g = final && final.winner;
+  const sv = final && final.winner ? (final.winner === final.left ? final.right : final.left) : null;
+  const semis = R >= 2 ? (slots[R - 2] || []) : [];
+  const br = semis.map((s) => (s.winner ? (s.winner === s.left ? s.right : s.left) : null)).filter(Boolean);
+  return {
+    gold: g ? { idx: g, name: pName(g) } : null,
+    silver: sv ? { idx: sv, name: pName(sv) } : null,
+    bronze: br.map((b) => ({ idx: b, name: pName(b) })),
+  };
+}
+
+/** 대진표의 '불참자' 같은 자리표시자는 메달리스트로 쓰지 않는다 */
+function isNoShow(name) {
+  return /^불참|^미출전|^미정$/.test(String(name || '').trim());
+}
+
+/** 확정 메달 — 실제 완료된 경기 결과만. 금·은=결승 승·패, 동=4강(준결승) 패자 2명 */
+function actualMedals(level) {
+  const R = level.rounds;
+  const out = { gold: null, silver: null, bronze: [], decided: 0 };
+  const finals = (level.matches || []).filter((m) => m.round === R && !m.bye);
+  const final = finals.find((m) => m.winner) || null;
+  if (final) {
+    const w = final.winner === 'L' ? final.left : final.right;
+    const l = final.winner === 'L' ? final.right : final.left;
+    if (w && (w.idx || w.name) && !isNoShow(w.name)) { out.gold = { idx: w.idx, name: w.name }; out.decided += 1; }
+    if (l && (l.idx || l.name) && !isNoShow(l.name)) { out.silver = { idx: l.idx, name: l.name }; out.decided += 1; }
   }
-  const chip = (icon, label, person) => {
-    const c = el('div', 'medal-chip');
-    c.innerHTML = `<div class="m">${icon}</div><div class="nm">${esc(person ? (pName(person.idx) || person.name || '') : '미정')}</div>` +
-      `<div class="tm">${esc(person && person.idx ? (pTeam(person.idx) || '') : label)}</div>`;
+  if (R >= 2) {
+    (level.matches || [])
+      .filter((m) => m.round === R - 1 && !m.bye && m.winner)
+      .sort((a, b) => a.matchIndex - b.matchIndex)
+      .slice(0, 2)
+      .forEach((m) => {
+        const l = m.winner === 'L' ? m.right : m.left;
+        if (l && (l.idx || l.name) && !isNoShow(l.name)) { out.bronze.push({ idx: l.idx, name: l.name }); out.decided += 1; }
+      });
+  }
+  return out;
+}
+
+/** 예상 vs 확정 같은 선수인가 (PlayerIDX 우선, 없으면 이름) */
+function samePerson(a, b) {
+  if (!a || !b) return false;
+  if (a.idx && b.idx) return String(a.idx) === String(b.idx);
+  return !!(a.name && b.name && a.name === b.name);
+}
+
+function renderMedals(level) {
+  const row = $('#medalRow');
+  const arow = $('#medalRowActual');
+  row.innerHTML = '';
+  arow.innerHTML = '';
+  const pred = modelMedals(level);
+  const act = actualMedals(level);
+
+  const chip = (icon, label, person, state) => {
+    const c = el('div', 'medal-chip' + (state === 'pending' ? ' pending' : ''));
+    const known = person && (pName(person.idx) || person.name);
+    const nm = known && !isNoShow(known) ? known : (person ? '—' : '경기 전');
+    const tm = person && person.idx ? (pTeam(person.idx) || '') : (state === 'pending' ? '' : label);
+    c.innerHTML = `<div class="m">${icon}</div><div class="nm">${esc(nm)}</div>` +
+      `<div class="tm">${esc(tm)}</div>` +
+      (state === 'hit' ? '<span class="hit">적중</span>' : '') +
+      (state === 'miss' ? '<span class="miss">빗나감</span>' : '');
     return c;
   };
-  row.appendChild(chip('🥇', '금', medals.gold));
-  row.appendChild(chip('🥈', '은', medals.silver));
-  row.appendChild(chip('🥉', '동', medals.bronze[0]));
-  row.appendChild(chip('🥉', '동', medals.bronze[1]));
-  $('#medalBasis').textContent = medals.actual ? '전산망 확정 결과' : '대진 시뮬레이션';
+
+  row.appendChild(chip('🥇', '금', pred.gold));
+  row.appendChild(chip('🥈', '은', pred.silver));
+  row.appendChild(chip('🥉', '동', pred.bronze[0]));
+  row.appendChild(chip('🥉', '동', pred.bronze[1]));
+
+  // 확정 메달 — 아무것도 확정되지 않았으면 안내 문구 한 줄
+  let hits = 0;
+  if (!act.decided) {
+    arow.innerHTML = '<p class="none-txt">아직 확정된 메달이 없습니다 (경기 전·진행 중)</p>';
+  } else {
+    const stateOf = (p, a) => {
+      if (!a) return 'pending';
+      return samePerson(p, a) ? 'hit' : 'miss';
+    };
+    const g = stateOf(pred.gold, act.gold);
+    const s = stateOf(pred.silver, act.silver);
+    const b1 = stateOf(pred.bronze[0], act.bronze[0]);
+    const b2 = stateOf(pred.bronze[1], act.bronze[1]);
+    [g, s, b1, b2].forEach((x) => { if (x === 'hit') hits += 1; });
+    // 결선은 치렀는데 상대가 불참(자리표시자)이면 '경기 전'이 아니라 '—'
+    const finalPlayed = (level.matches || []).some((m) => m.round === level.rounds && !m.bye && m.winner);
+    arow.appendChild(chip('🥇', '금', act.gold, g));
+    arow.appendChild(chip('🥈', '은', act.silver || (finalPlayed ? { name: '—' } : null), s));
+    arow.appendChild(chip('🥉', '동', act.bronze[0], b1));
+    arow.appendChild(chip('🥉', '동', act.bronze[1], b2));
+  }
+  $('#medalBasis').textContent = '모델 예측 · 결과 미반영';
+  $('#medalActualBasis').textContent = act.decided
+    ? `실제 결과 · ${act.decided}/4 확정 · 예상 적중 ${hits}`
+    : '실제 경기 결과';
 }
 
 /* ---------------------------------------------------------------- player DB */

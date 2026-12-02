@@ -15,7 +15,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=9">
+<link rel="stylesheet" href="app.css?v=10">
 </head>
 <body>
 <div id="app">
@@ -126,8 +126,11 @@
 
       <div id="bracketBody" class="hidden">
         <div class="bracket-summary card">
-          <h2 class="card-h">예상 메달리스트 <span class="hint" id="medalBasis">시뮬레이션</span></h2>
+          <h2 class="card-h">예상 메달리스트 <span class="hint" id="medalBasis">모델 예측</span></h2>
           <div id="medalRow" class="medal-row"></div>
+          <div class="medal-sep"></div>
+          <h2 class="card-h">확정 메달리스트 <span class="hint" id="medalActualBasis">실제 경기 결과</span></h2>
+          <div id="medalRowActual" class="medal-row"></div>
         </div>
         <div class="bracket-nav">
           <div class="round-nav" id="roundNav" aria-label="라운드 빠른 이동"></div>
@@ -179,6 +182,6 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
