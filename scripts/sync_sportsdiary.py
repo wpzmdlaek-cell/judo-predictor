@@ -290,6 +290,64 @@ def fetch_skills(idx: str) -> dict:
             "winTotal": sum(r["n"] for r in rows_w), "lossTotal": sum(r["n"] for r in rows_l)}
 
 
+# --------------------------------------------------------------- 좌/우 기술별 득실점
+# 표(table.skill-part)의 td는 비어 있고, 값은 응답 끝의 <script>에
+#   득점 Rname1(좌/우)·Rname2(기술명)·Rname3(횟수), 실점 mRname1~3
+# 으로 '^'로 이어 붙여 내려온다. 누르기·조르기·꺾기·되치기·굳히기는 좌/우 구분이
+# 없어 이 배열에 아예 없다(iSkillResult 합계에는 들어 있다).
+LR_SINCE = "2023-01-01"
+LR_NO_SIDE = re.compile(r"누르기|조르기|꺾기|되치기|굳히기")
+
+
+def _js_str_array(html: str, var: str) -> list[str]:
+    m = re.search(r"var\s+" + var + r"\s*=\s*\"([^\"]*)\"", html)
+    if not m:
+        return []
+    return m.group(1).split("^")[1:]
+
+
+def parse_lr_skills(html: str) -> dict:
+    """analysis-match-skill.asp 응답 → {lr:[좌득,우득,좌실,우실], lr_list:[[기술,좌득,우득,좌실,우실]…]}"""
+    rows: dict[str, list[int]] = {}
+
+    def add(sides, names, counts, col):
+        for side, name, cnt in zip(sides, names, counts):
+            name = (name or "").strip()
+            if not name or LR_NO_SIDE.search(name):
+                continue
+            try:
+                n = int(cnt or 0)
+            except ValueError:
+                continue
+            if n <= 0:
+                continue
+            r = rows.setdefault(name, [0, 0, 0, 0])
+            if side == "왼쪽":
+                r[col] += n
+            elif side == "오른쪽":
+                r[col + 1] += n
+
+    add(_js_str_array(html, "Rname1"), _js_str_array(html, "Rname2"),
+        _js_str_array(html, "Rname3"), 0)
+    add(_js_str_array(html, "mRname1"), _js_str_array(html, "mRname2"),
+        _js_str_array(html, "mRname3"), 2)
+    lr = [0, 0, 0, 0]
+    for v in rows.values():
+        for i in range(4):
+            lr[i] += v[i]
+    lst = sorted(rows.items(), key=lambda kv: -(kv[1][0] + kv[1][1] + kv[1][2] + kv[1][3]))
+    return {"lr": lr, "lr_list": [[k] + v for k, v in lst], "empty": not rows}
+
+
+def fetch_lr_skills(idx: str) -> dict:
+    """좌/우 기술별 득실점 — app.js lrBadge()/lrLine()이 그대로 읽는 형태."""
+    html = post_form("/M_Player/Ajax/analysis-match-skill.asp",
+                     {"SDate": LR_SINCE, "EDate": f"{datetime.now(KST).year + 1}-12-31",
+                      "iPlayerIDX": hexidx(idx), "GameTitleIDX": ""},
+                     "/M_Player/Analysis/analysis-match-result.asp", ttl=86400)
+    return parse_lr_skills(html)
+
+
 def fetch_medals(idx: str, since: str = "2023-01-01") -> list[dict]:
     html = post_form("/M_Player/Ajax/record-srch-winner.asp",
                      {"SDate": since, "EDate": "", "GroupGameGb": "sd040001", "TeamGb": "",
@@ -794,39 +852,59 @@ def build_h2h(collected: dict[str, dict]) -> dict:
 # 에 1~5경기 표본 페널티를 곱해 0~100점으로 만든다. 계산식은 app.js의
 # formScore()/smoothedRate()와 같은 규칙을 쓴다.
 MEDAL_W = {"금메달": 3, "은메달": 2, "동메달": 1}
-ELITE_NOT_NATIONAL = re.compile(r"생활체육|동호인|시장배|시장기|교육감|구청장|군수|KATA|테스트")
-ELITE_TITLE = re.compile(r"전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기"
-                         r"|전국체육고등학교|전국소년체육대회|전국체육대회")
-ELITE_FINALS_ONLY = re.compile(r"전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기")
-ELITE_QUALIFIER = re.compile(r"선발전|평가대회")
+# app.js isEliteTournament()와 같은 규칙(v14) — 수집 목록에 없는 과거 대회도 이름으로 판별한다.
+ELITE_NOT_NATIONAL = re.compile(r"생활체육|생체|동호인|시장배|시장기|교육감|구청장|군수|KATA|테스트|동아리")
+ELITE_REGION = re.compile(r"서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남"
+                         r"|제주특별|수원|성남|안양|광명|시흥|파주|하남|화성|과천|김포|남양주|오산|평택"
+                         r"|의정부|춘천|청주|천안|전주|창원|포항|구미|호서")
+ELITE_REGIONAL_TITLE = re.compile(r"회장기|회장배|시장기|시장배|교육감|지사배|체육대회|체육대축전"
+                                  r"|도민체전|기념|체육회장배")
+ELITE_QUALIFIER = re.compile(r"선발전|선발대회|예선|평가전|평가대회")
+ELITE_FINALS = re.compile(r"전국유도대회|국제유도대회|Jeju\s*cup|연맹전|전국청소년유도선수권"
+                          r"|문화체육관광부장관|전국체육고등학교|전국소년체육대회|전국체육대회|YMCA|교보생명"
+                          r"|청풍기|양구평화컵|철원컵|김천컵|제주컵|용인대|양평몽양컵|순천만국가정원컵")
+ELITE_NATIONAL = re.compile(r"전국|국제|International|Jeju", re.I)
 
 
 def is_elite_name(nm: str | None) -> bool:
-    """전국 엘리트 본선 대회인가 (시·도 회장기·광역시 체육대회·선발전·생활체육 제외)."""
+    """전국 엘리트 본선 대회인가 (시·도 회장기·광역시 체육대회·선발전·생활체육 제외).
+
+    v14: 이름 규칙만으로 판별하므로 수집 범위(2025~2026) 밖의 과거(2024년 등)
+    전국 대회 입상도 빠지지 않는다."""
+    if not nm:
+        return False
+    nm = re.sub(r"\s+", " ", nm).strip()
     if not nm:
         return False
     if ELITE_NOT_NATIONAL.search(nm):
         return False
-    if ELITE_QUALIFIER.search(nm):
-        return bool(ELITE_FINALS_ONLY.search(nm))
-    return bool(ELITE_TITLE.search(nm))
+    if ELITE_REGION.search(nm) and ELITE_REGIONAL_TITLE.search(nm):
+        return False
+    if ELITE_QUALIFIER.search(nm) and not re.search(r"겸|및", nm):
+        return False
+    return bool(ELITE_NATIONAL.search(nm) or ELITE_FINALS.search(nm))
 
 
 def _recency(date_str: str) -> float:
     if not date_str:
-        return 0.3
+        return 0.35
     try:
         d = datetime.fromisoformat(date_str[:10]).date()
     except Exception:  # noqa: BLE001
-        return 0.3
+        return 0.35
     days = (datetime.now(KST).date() - d).days
-    if days <= 180:
-        return 1.0
     if days <= 365:
-        return 0.8
+        return 1.0
     if days <= 730:
-        return 0.55
-    return 0.3
+        return 0.65
+    return 0.35
+
+
+def past_meta(name: str, year: str | int | None) -> dict:
+    """수집 목록에 없는 과거 대회의 가상 항목 (app.js pastTournament())."""
+    ym = re.search(r"(20\d\d)", name or "")
+    y = (ym.group(1) if ym else str(year or ""))
+    return {"name": name, "lastGameDay": f"{y}-07-01" if y else "", "year": y or None}
 
 
 def elite_form(detail: dict | None, tmeta: dict[str, dict], tname: dict[str, dict]) -> float:
@@ -839,7 +917,13 @@ def elite_form(detail: dict | None, tmeta: dict[str, dict], tname: dict[str, dic
         if not w:
             continue
         t = tmeta.get(str(m.get("g"))) if m.get("g") else tname.get(m.get("n") or "")
-        if not t or not is_elite_name(t.get("name")):
+        if not t:
+            # 수집 목록에 없는 과거 대회 — 이름 규칙으로 전국 엘리트만 인정
+            if is_elite_name(m.get("n")) and not re.search(r"생활체육|동호인", (m.get("d") or "") + " " + (m.get("n") or "")):
+                t = past_meta(m.get("n") or "", m.get("y"))
+            else:
+                continue
+        elif not is_elite_name(t.get("name")):
             continue
         if re.search(r"생활체육|동호인", (m.get("d") or "") + " " + (m.get("n") or "")):
             continue
@@ -849,7 +933,11 @@ def elite_form(detail: dict | None, tmeta: dict[str, dict], tname: dict[str, dic
         if a.get("r") in MEDAL_W or not re.search(r"8강|16강", a.get("r") or ""):
             continue
         t = tname.get(a.get("n") or "")
-        if not t or not is_elite_name(t.get("name")):
+        if not t:
+            if not is_elite_name(a.get("n")):
+                continue
+            t = past_meta(a.get("n") or "", a.get("y"))
+        elif not is_elite_name(t.get("name")):
             continue
         pts += 0.15 * _recency(t.get("lastGameDay") or (f"{a.get('y')}-07-01" if a.get("y") else ""))
     return 1 - math.exp(-pts / 4) if pts > 0 else 0.0
@@ -1465,14 +1553,20 @@ def apply_detail(idx: str, rec: dict, entry: dict, tname: dict, h2h: dict,
         "tours": (tours or {}).get(idx, []),
         "syncedAt": datetime.now(KST).isoformat(timespec="seconds"),
     }
+    # 좌/우 기술별 득실점(analysis-match-skill.asp) — 값을 받은 경우에만 키를 넣는다
+    lr = rec.get("lr") or {}
+    if lr.get("lr_list") or lr.get("lr"):
+        detail["lr"] = lr.get("lr") or [0, 0, 0, 0]
+        detail["lr_list"] = lr.get("lr_list") or []
     return detail, has_any
 
 
 def fetch_detail_bundle(idx: str) -> dict:
-    """선수 1명 상세 5종(프로필·통산전적·기술·입상·대회성적) — 실패 항목은 None"""
+    """선수 1명 상세 6종(프로필·통산전적·기술·좌우기술·입상·대회성적) — 실패 항목은 None"""
     out: dict[str, object] = {}
     for key, fn in (("profile", fetch_profile), ("total", fetch_total),
-                    ("skills", fetch_skills), ("medals", fetch_medals),
+                    ("skills", fetch_skills), ("lr", fetch_lr_skills),
+                    ("medals", fetch_medals),
                     ("achievements", fetch_gameresults)):
         try:
             out[key] = fn(idx)
@@ -1554,6 +1648,88 @@ def fill_details(index: dict, tname: dict, h2h: dict, wm: dict, budget_s: int = 
     return written[0]
 
 
+def backfill_lr(budget_s: int = 240, workers: int = 8, max_n: int = 0,
+                refresh: bool = False) -> int:
+    """상세 파일에 좌/우 기술(lr)이 없는 선수를 채운다.
+
+    기술·경기 기록이 있는 선수만 대상으로 하고, 경기량이 많은 선수부터 채운다.
+    refresh=True 면 이미 lr이 있어도 다시 받는다(기술 기록이 늘어난 선수 갱신용).
+    """
+    det_dir = os.path.join(DATA, "player")
+    if not os.path.isdir(det_dir):
+        return 0
+    targets: list[tuple[str, int]] = []
+    for fn in os.listdir(det_dir):
+        if not fn.endswith(".json"):
+            continue
+        idx = fn[:-5]
+        try:
+            with open(os.path.join(det_dir, fn), encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:  # noqa: BLE001
+            continue
+        if not refresh and d.get("lr") is not None:
+            continue
+        sk = d.get("skills") or {}
+        if not sk.get("wt") and not sk.get("lt"):
+            continue          # 기술 기록이 없으면 좌/우도 없다
+        targets.append((idx, -int((d.get("rec") or {}).get("g") or 0)))
+    targets.sort(key=lambda x: (x[1], x[0]))
+    if max_n:
+        targets = targets[:max_n]
+    if not targets:
+        print("[i] 좌/우 기술 보충 대상 없음", flush=True)
+        return 0
+    print(f"[i] 좌/우 기술 보충 대상 {len(targets)}명 (예산 {budget_s}s, workers {workers})", flush=True)
+
+    t0 = time.time()
+    done = written = failed = 0
+    lock = threading.Lock()
+
+    def work(idx: str) -> bool:
+        try:
+            lr = fetch_lr_skills(idx)
+        except Exception:  # noqa: BLE001
+            return False
+        if lr.get("empty"):
+            lr = {"lr": [0, 0, 0, 0], "lr_list": []}
+        path = os.path.join(det_dir, f"{idx}.json")
+        with lock:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+            except Exception:  # noqa: BLE001
+                return False
+            d["lr"] = lr.get("lr") or [0, 0, 0, 0]
+            d["lr_list"] = lr.get("lr_list") or []
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, separators=(",", ":"))
+        return True
+
+    with ThreadPoolExecutor(max_workers=max(2, workers)) as ex:
+        futs = {ex.submit(work, i): i for i, _ in targets}
+        for f in futs:
+            left = budget_s - (time.time() - t0)
+            if left <= 0:
+                break
+            try:
+                ok = f.result(timeout=left)
+            except Exception:  # noqa: BLE001
+                ok = False
+            done += 1
+            if ok:
+                written += 1
+            else:
+                failed += 1
+            if done % 200 == 0:
+                print(f"    {done}/{len(targets)} (저장 {written} 실패 {failed}) "
+                      f"{time.time() - t0:.0f}s", flush=True)
+        ex.shutdown(wait=False, cancel_futures=True)
+    print(f"[i] 좌/우 기술 보충 완료 저장 {written}명 / 시도 {done}명 / 실패 {failed}명 "
+          f"(대상 {len(targets)}명, {time.time() - t0:.0f}s)", flush=True)
+    return written
+
+
 def quick_targets(days: int) -> set[str]:
     """--quick 대상: 최근 `days`일 안에 경기가 있었던 대회 + meta.featured.
 
@@ -1617,7 +1793,19 @@ def main():
                     help="이미 있는 상세 파일까지 다시 만든다(캐시 사용, 스키마 보강용)")
     ap.add_argument("--rank-only", action="store_true",
                     help="대회·선수 재수집 없이 players.json의 랭킹 점수·엘리트 여부만 다시 계산")
+    ap.add_argument("--lr-backfill", action="store_true",
+                    help="상세 파일에 좌/우 기술(lr)이 없는 선수를 시간 예산 안에서 채운다")
+    ap.add_argument("--lr-budget", type=int, default=240,
+                    help="--lr-backfill 시간 예산(초)")
+    ap.add_argument("--lr-refresh", action="store_true",
+                    help="--lr-backfill: 이미 있는 선수도 다시 받는다(기술 기록 증분 반영)")
     args = ap.parse_args()
+
+    if args.lr_backfill:
+        os.makedirs(DATA, exist_ok=True)
+        backfill_lr(budget_s=args.lr_budget, workers=max(2, args.workers),
+                    refresh=args.lr_refresh)
+        return
 
     # 스포츠다이어리 공식 입상 랭킹(종별·체급별 2026 시즌) — 모든 모드에서 가볍게 갱신한다.
     # 실패해도 수집·배포는 그대로 진행하고 기존 data/rankings.json을 쓴다.

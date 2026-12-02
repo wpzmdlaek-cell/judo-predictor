@@ -201,6 +201,126 @@ def pct(v):
     return '—' if v is None else f'{v*100:.0f}%'
 
 
+# ---------------------------------------------------------------- v14 회귀 케이스
+# 과거(2024년 등) 전국 엘리트 대회명만 점수에 반영하고, 생활체육·시도·선발전은 제외
+eval_elite = None
+ELITE_CASES = [
+    (True, '2024 회장기전국유도대회(2025년 1차 국가대표 선발전 겸)'),
+    (True, '제53회 전국소년체육대회'),
+    (True, '2024 양구평화컵전국유도대회'),
+    (True, '2024 철원컵전국유도대회'),
+    (True, '제56회 전국소년체육대회 및 제108회 전국체육대회 대비 평가대회'),
+    (True, '2023 제주컵국제유도대회'),
+    (True, '2017 회장기 전국 유도대회'),
+    (True, '제16회 청풍기전국유도대회'),
+    (False, '(회장기, 생체)제27회 강원특별자치도회장기 유도대회 (제55회 전국소년체육대회 2차 선발전 겸)'),
+    (False, '(강원) 제54회 전국소년체육대회 2차 선발전'),
+    (False, '제56회 전국소년체육대회 1차 선발전'),
+    (False, '2025 경기도교육감배유도대회(제54회 전국소년체육대회 최종선발전 겸)'),
+    (False, '2026 안양시회장기 경기도유도대회'),
+    (False, '제36회 대전광역시 회장기 유도대회'),
+    (False, '2024 대전광역시 시장기 유도대회'),
+    (False, '2024 만세보령배 회장기 생활체육전국유도대회'),
+    (False, '제72회 경기도체육대회 2026 광주'),
+    (False, '제16회 서울특별시 3.1절기념 유도대회 및 제48회 전국소년체전 1차 선발전'),
+    (False, '2023 서울컵유도대회'),
+]
+
+# 좌/우 기술 성향 — (선수IDX, 기대 라벨, 기대 좌측%)
+LR_CASES = [
+    ('39842', '양쪽 구사', 41),
+    ('44065', '양쪽 구사', 45),
+    ('60387', '좌측 주력', 80),
+    ('28707', '우측 주력', 24),
+]
+LR_SMALL = '71556'     # 표본 1회 — 성향을 단정하지 않아야 한다
+
+
+def js_detail(ctx, idx):
+    ctx.set('__d', json.dumps(detail(ctx, idx), ensure_ascii=False))
+
+
+def check_elite_past(ctx):
+    """2024년 입상 3건이 모두 반영되고, 생활체육·과거 기록은 그대로 빠지는지"""
+    js_detail(ctx, '39842')
+    r = json.loads(ctx.eval("""(function(){
+      var d=JSON.parse(__d);
+      var rows=(d.med||[]).map(function(m){var t=eliteTournamentOf(m);
+        return {n:m.n, r:m.r, counted:!!t, past:!!(t&&t.past), day:(t&&t.lastGameDay)||''};});
+      var f=formScore(d);
+      var r24=recency('2024-07-01'), r25=recency('2025-07-01'), r26=recency('2026-07-01');
+      return JSON.stringify({rows:rows, form:f, rec:[r24,r25,r26]});
+    })()"""))
+    rows = r['rows']
+    ok_cnt = len(rows) == 3 and all(x['counted'] and x['past'] for x in rows)
+    ok_form = r['form']['medals'] == 3 and r['form']['dropped'] == 0 and r['form']['pts'] > 0
+    ok_rec = r['rec'] == [0.35, 0.65, 1]
+    print('')
+    print('■ 2024 전국 엘리트 반영 — 김민수[39842]')
+    for x in rows:
+        print(f"  - {'반영' if x['counted'] else '제외'} {x['r']} {x['n'][:38]} ({x['day'] or '날짜없음'})")
+    print(f"  입상 {r['form']['medals']}건(제외 {r['form']['dropped']}) pts={r['form']['pts']:.2f} "
+          f"· 최근성 2024={r['rec'][0]} 2025={r['rec'][1]} 2026={r['rec'][2]}")
+    print(f"  판정: {'OK' if (ok_cnt and ok_form and ok_rec) else '*** FAIL ***'}")
+
+    # 생활체육·시도 대회는 그대로 제외되는지(과거 기록도)
+    js_detail(ctx, '40866')
+    r2 = json.loads(ctx.eval("""(function(){
+      var d=JSON.parse(__d);
+      var rows=(d.med||[]).filter(function(m){return /2024/.test(m.n||'');}).map(function(m){
+        return {n:m.n, counted:!!eliteTournamentOf(m)};});
+      return JSON.stringify({rows:rows, form:formScore(d)});
+    })()"""))
+    ok2 = all(not x['counted'] for x in r2['rows']) and r2['form']['dropped'] > 0
+    print('')
+    print('■ 과거 생활체육·시도 제외 — 이나윤[40866]')
+    for x in r2['rows']:
+        print(f"  - {'반영' if x['counted'] else '제외'} {x['n'][:40]}")
+    print(f"  제외 {r2['form']['dropped']}건 · 판정: {'OK' if ok2 else '*** FAIL ***'}")
+
+    ctx.set('__names', json.dumps([n for _, n in ELITE_CASES], ensure_ascii=False))
+    got = json.loads(ctx.eval(
+        "JSON.stringify(JSON.parse(__names).map(function(n){return isEliteTournament({name:n});}))"))
+    bad = [(exp, n) for (exp, n), g in zip(ELITE_CASES, got) if exp != g]
+    print('')
+    print(f"■ 엘리트 대회명 판별 {len(ELITE_CASES)}건 중 불일치 {len(bad)}건")
+    for exp, n in bad:
+        print(f"  - 기대 {'반영' if exp else '제외'} · 실제 반대: {n}")
+    print(f"  판정: {'OK' if not bad else '*** FAIL ***'}")
+    return ok_cnt and ok_form and ok_rec and ok2 and not bad
+
+
+def check_lr(ctx):
+    """좌/우 기술 성향 판정 + 기술별 좌/우 표기"""
+    ok = True
+    print('')
+    print('■ 좌/우 기술 성향 판정')
+    for idx, label, lp in LR_CASES:
+        js_detail(ctx, idx)
+        r = json.loads(ctx.eval("""(function(){
+          var d=JSON.parse(__d); var t=lrTendency(d); var lr=d.lr||[];
+          var tech=(lrMap(d)['업어치기']||null);
+          return JSON.stringify({label:t&&t.label, lp:t&&t.lp, rp:t&&t.rp, basis:t&&t.basis,
+            lr:lr, tech:lrSideText(d,'업어치기','win')});
+        })()"""))
+        good = r['label'] == label and r['lp'] == lp and r['basis'] >= 3
+        ok = ok and good
+        print(f"  - {pName(ctx, idx)}[{idx}] 좌 {r['lr'][0] if r['lr'] else '-'}·우 {r['lr'][1] if r['lr'] else '-'} "
+              f"→ {r['label']}({r['lp']}%/{r['rp']}%, 표본 {r['basis']}) "
+              f"기술표기 '{r['tech']}' → {'OK' if good else '*** FAIL ***'}")
+    js_detail(ctx, LR_SMALL)
+    small = json.loads(ctx.eval("JSON.stringify({t:lrTendency(JSON.parse(__d))})"))
+    ok_small = small['t'] is None
+    print(f"  - {pName(ctx, LR_SMALL)}[{LR_SMALL}] 표본 1회 → "
+          f"{'판정 보류 OK' if ok_small else '*** FAIL(성향 단정) ***'}")
+    # 김민수 업어치기 좌 5 · 우 1 (iSkillResult 업어치기 6회와 합이 맞아야 한다)
+    js_detail(ctx, '39842')
+    r = json.loads(ctx.eval("JSON.stringify({t:lrSideText(JSON.parse(__d),'업어치기','win')})"))
+    ok_tech = r['t'] == '좌 5 · 우 1'
+    print(f"  - 김민수 업어치기 표기 '{r['t']}' → {'OK' if ok_tech else '*** FAIL ***'}")
+    return ok and ok_small and ok_tech
+
+
 def show(ctx, a, b, desc, chk):
     r = run(ctx, a, b)
     A, B = r['a'], r['b']
@@ -253,6 +373,9 @@ if __name__ == '__main__':
     print(f"■ 전국 엘리트 한정: 김성현 {fm['a']['form']['medals']}건(제외 {fm['a']['form']['dropped']}) vs "
           f"박준현 {fm['b']['form']['medals']}건(제외 {fm['b']['form']['dropped']}) → "
           f"{'OK' if chk else '*** FAIL ***'}")
+    # ---------------------------------------------------------------- v14: 과거(2024) 엘리트 + 좌우기술
+    allok = check_elite_past(ctx) and allok
+    allok = check_lr(ctx) and allok
     r1, r2 = run(ctx, '44065', '22871'), run(ctx, '22871', '44065')
     sym = abs(r1['pA'] + r2['pA'] - 1) < 0.03
     allok = allok and sym

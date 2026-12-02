@@ -226,6 +226,48 @@ select, input { font: inherit; color: inherit; }
 .tech-match b { color: var(--gold); }
 .tech-empty { font-size: 11.5px; color: var(--dim); }
 
+/* ---------- 좌/우 기술 성향 (v14) ---------- */
+.lr-sum { display: grid; gap: 8px; margin-bottom: 12px; padding-bottom: 11px; border-bottom: 1px dashed var(--line); }
+.lr-item { background: #0d1728; border: 1px solid var(--line); border-radius: 11px; padding: 8px 9px; }
+.lr-item.a { border-left: 3px solid var(--a); }
+.lr-item.b { border-left: 3px solid var(--b); }
+.lr-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.lr-top .who { font-size: 12px; font-weight: 800; color: #dbe6f7; }
+.lr-top .lr-basis { margin-left: auto; font-size: 9.5px; color: var(--dim); white-space: nowrap; }
+.lr-cap { font-size: 10.5px; font-weight: 800; color: var(--muted); }
+.lr-badge {
+  display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9.5px;
+  font-weight: 800; letter-spacing: -.2px; border: 1px solid transparent; white-space: nowrap;
+}
+.lr-badge.right { color: #c4b5fd; background: rgba(139,92,246,.16); border-color: rgba(139,92,246,.5); }
+.lr-badge.left { color: #fcd34d; background: rgba(245,158,11,.15); border-color: rgba(245,158,11,.5); }
+.lr-badge.both { color: #6ee7b7; background: rgba(52,211,153,.13); border-color: rgba(52,211,153,.45); }
+.lr-badge.mix { color: #a5b4c8; background: rgba(148,163,184,.12); border-color: rgba(148,163,184,.35); }
+.lr-bar {
+  display: flex; height: 18px; border-radius: 6px; overflow: hidden; background: #0a1220;
+  border: 1px solid #16233a; margin-bottom: 5px;
+}
+.lr-bar i {
+  display: flex; align-items: center; justify-content: center; height: 100%;
+  font-size: 9.5px; font-style: normal; font-weight: 800; color: #04121f;
+  white-space: nowrap; overflow: hidden; transition: width .45s ease;
+}
+.lr-bar i.l { background: linear-gradient(90deg, #b45309, #f59e0b); color: #241503; }
+.lr-bar i.r { background: linear-gradient(90deg, #8b5cf6, #6d28d9); color: #f4f1ff; }
+.lr-num { font-size: 10.5px; color: #93a6c2; font-variant-numeric: tabular-nums; }
+.lr-tip { font-size: 9.5px; color: var(--dim); margin: 7px 0 0; line-height: 1.45; }
+.lr-detail { margin-bottom: 11px; padding-bottom: 10px; border-bottom: 1px dashed var(--line); }
+/* 기술 한 줄 아래의 좌/우 표기 */
+.tech-line .lr-sub, .sb .lr-sub {
+  grid-column: 1 / -1; margin-top: -2px; font-size: 9.5px; color: #7d8fa9;
+  font-variant-numeric: tabular-nums; letter-spacing: -.2px;
+}
+.tech-line:has(.lr-sub), .sb:has(.lr-sub) { margin-bottom: 7px; }
+@media (max-width: 380px) {
+  .lr-bar { height: 16px; }
+  .lr-top .lr-basis { display: none; }
+}
+
 /* ---------- h2h / recent ---------- */
 .h2h-line {
   display: flex; align-items: center; gap: 8px; padding: 7px 0;

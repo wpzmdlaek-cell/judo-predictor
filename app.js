@@ -224,18 +224,35 @@ const MEDAL_W = { '금메달': 3, '은메달': 2, '동메달': 1 };
    '체육대회'가 들어 수집 필터를 통과한 지역 대회가 섞여 있다. 이를 그대로 점수에 넣으면
    생활체육·시도 메달이 많은 선수가 전국 엘리트 성적보다 과대평가된다(김성현 50518 사례).
    전국 본선 대회명만 남기고, 선발전·평가대회는 본선 이름을 함께 가진 경우만 인정. */
-const ELITE_NOT_NATIONAL = /생활체육|동호인|시장배|시장기|교육감|구청장|군수|KATA|테스트/;
-const ELITE_TITLE = /전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기|전국체육고등학교|전국소년체육대회|전국체육대회/;
-const ELITE_FINALS_ONLY = /전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기/;
-const ELITE_QUALIFIER = /선발전|평가대회/;
+const ELITE_NOT_NATIONAL = /생활체육|생체|동호인|시장배|시장기|교육감|구청장|군수|KATA|테스트|동아리/;
+const ELITE_REGION = /서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주특별|수원|성남|안양|광명|시흥|파주|하남|화성|과천|김포|남양주|오산|평택|의정부|춘천|청주|천안|전주|창원|포항|구미|호서/;
+const ELITE_REGIONAL_TITLE = /회장기|회장배|시장기|시장배|교육감|지사배|체육대회|체육대축전|도민체전|기념|체육회장배/;
+const ELITE_QUALIFIER = /선발전|선발대회|예선|평가전|평가대회/;
+const ELITE_FINALS = /전국유도대회|국제유도대회|Jeju\s*cup|연맹전|전국청소년유도선수권|문화체육관광부장관|전국체육고등학교|전국소년체육대회|전국체육대회|YMCA|교보생명|청풍기|양구평화컵|철원컵|김천컵|제주컵|용인대|양평몽양컵|순천만국가정원컵/;
+const ELITE_NATIONAL = /전국|국제|International|Jeju/i;
 
-/** 전국 엘리트 대회인가 (시·도 대회·선발전·생활체육 제외) */
+/** 전국 엘리트 대회인가 (시·도 대회·선발전·생활체육 제외)
+    v14: 수집 대회 목록(DATA.tIndex, 2025~2026)에 없는 과거(2024년 등) 대회도
+    이름 규칙만으로 판별한다 — 2024 회장기·전국소년체육대회·양구평화컵처럼
+    정식 전국 대회가 '점수 미반영'으로 빠지던 문제를 고치기 위해서다. */
 function isEliteTournament(t) {
   if (!t) return false;
-  const nm = t.name || '';
-  if (ELITE_NOT_NATIONAL.test(nm)) return false;
-  if (ELITE_QUALIFIER.test(nm)) return ELITE_FINALS_ONLY.test(nm);
-  return ELITE_TITLE.test(nm);
+  const nm = String(t.name || '').replace(/\s+/g, ' ').trim();
+  if (!nm) return false;
+  if (ELITE_NOT_NATIONAL.test(nm)) return false;                 // 생활체육·시장기·교육감배 등
+  if (ELITE_REGION.test(nm) && ELITE_REGIONAL_TITLE.test(nm)) return false;   // 시·도 회장기·시장배·도민체전
+  if (ELITE_QUALIFIER.test(nm) && !/겸|및/.test(nm)) return false;            // 단독 선발전·예선
+  return ELITE_NATIONAL.test(nm) || ELITE_FINALS.test(nm);
+}
+
+/** 수집 목록에 없는 과거 대회의 가상 항목 — 이름의 연도(없으면 입상 연도)로 날짜를 만든다.
+    최근성 가중치가 1년/2년 경계라 연도만 알아도 판정이 같고, as-of 비교에도 쓸 수 있다. */
+function pastTournament(item) {
+  const name = String((item && item.n) || '').trim();
+  const ym = /(20\d\d)/.exec(name);
+  const year = (ym && ym[1]) || String((item && item.y) || '');
+  const day = year ? `${year}-07-01` : '';
+  return { id: 'past:' + name, name: name, lastGameDay: day, year: year || null, past: true };
 }
 
 /* ach(대회 성적)에는 대회 ID가 없어 대회명으로 찾는다. tIndex가 갱신되면 다시 만든다. */
@@ -257,19 +274,27 @@ function eliteTournamentByName(name) {
 function eliteTournamentOf(item) {
   if (!item) return null;
   const t = item.g ? (DATA.tIndex || {})[item.g] : eliteTournamentByName(item.n);
-  if (!t || !isEliteTournament(t)) return null;
+  if (t) {
+    if (!isEliteTournament(t)) return null;
+    if (/생활체육|동호인/.test((item.d || '') + ' ' + (item.n || ''))) return null;
+    return t;
+  }
+  // 수집 목록에 없는 과거 대회 — 이름 규칙으로 전국 엘리트만 인정한다
+  if (!item.n || !isEliteTournament({ name: item.n })) return null;
   if (/생활체육|동호인/.test((item.d || '') + ' ' + (item.n || ''))) return null;
-  return t;
+  return pastTournament(item);
 }
+
+/** 최근성 가중치 — 최근 1년 1.0, 작년(1~2년) 0.65, 2년 이상 0.35 (v14)
+    과거 전국대회 입상도 누락되지 않게 하되 최신 성적의 변별력은 유지한다. */
 function recency(dateStr, now = Date.now()) {
-  if (!dateStr) return 0.3;
+  if (!dateStr) return 0.35;
   const t = Date.parse(dateStr + 'T00:00:00+09:00');
-  if (isNaN(t)) return 0.3;
+  if (isNaN(t)) return 0.35;
   const days = (now - t) / 86400000;
-  if (days <= 180) return 1;
-  if (days <= 365) return 0.8;
-  if (days <= 730) return 0.55;
-  return 0.3;
+  if (days <= 365) return 1;
+  if (days <= 730) return 0.65;
+  return 0.35;
 }
 
 /** 최근 입상 점수 — 전국 엘리트 대회 입상만 반영, 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다)
@@ -297,6 +322,67 @@ function formScore(detail, asOf) {
     pts += 0.15 * recency(t.lastGameDay || (a.y ? `${a.y}-07-01` : ''), now);
   }
   return { norm: pts > 0 ? 1 - Math.exp(-pts / 4) : 0, pts, medals: n, gold, silver, bronze, dropped };
+}
+
+/* ---------------------------------------------------------------- 좌/우 기술 성향 (v14)
+   상세 파일의 lr = [좌득, 우득, 좌실, 우실], lr_list = [[기술, 좌득, 우득, 좌실, 우실], …]
+   (전산망 analysis-match-skill.asp). 누르기·조르기·꺾기·되치기·굳히기는 전산망이
+   좌/우를 나누지 않아 이 합계에서 빠져 있다 — 그래서 비율은 '던지는 기술' 기준이다. */
+function lrData(detail) {
+  const lr = detail && detail.lr;
+  if (!Array.isArray(lr) || lr.length < 4) return null;
+  const list = (detail.lr_list || []).filter((r) => Array.isArray(r) && r[0]);
+  return { lr: lr.map((x) => Number(x) || 0), list };
+}
+function lrMap(detail) {
+  const m = {};
+  ((detail && detail.lr_list) || []).forEach((r) => { if (r && r[0]) m[r[0]] = r; });
+  return m;
+}
+/** 성향 판정 — 좌·우 각 3회 이상 & 양쪽 25% 이상이면 '양쪽 구사', 한쪽 75% 이상이면 그쪽 주력.
+    던지는 기술(득점) 기준이고, 득점 기록이 없을 때만 실점으로 본다.
+    표본이 3회 미만이면 성향을 단정하지 않는다(바·배지 모두 숨김). */
+function lrTendency(detail) {
+  const d = lrData(detail);
+  if (!d) return null;
+  const [gl, gr, ll, rr] = d.lr;
+  const gain = gl + gr, loss = ll + rr;
+  const useGain = gain > 0;
+  const basis = useGain ? gain : loss;
+  if (basis < 3) return null;
+  const left = useGain ? gl : ll, right = useGain ? gr : rr;
+  const lp = Math.round((left * 100) / basis), rp = 100 - lp;
+  let label = '좌우 균형', cls = 'mix';
+  if (!useGain) { label = '실점 좌우'; cls = 'mix'; }
+  else if (left >= 3 && right >= 3 && lp >= 25 && rp >= 25) { label = '양쪽 구사'; cls = 'both'; }
+  else if (rp >= 75) { label = '우측 주력'; cls = 'right'; }
+  else if (lp >= 75) { label = '좌측 주력'; cls = 'left'; }
+  return { gl, gr, ll, rr, gain, loss, basis, useGain, left, right, lp, rp, label, cls };
+}
+/** 기술 한 줄의 좌/우 분리 — '좌 4 · 우 10' (없으면 빈 문자열) */
+function lrSideText(detail, tech, kind) {
+  const row = lrMap(detail)[tech];
+  if (!row) return '';
+  const l = kind === 'win' ? row[1] : row[3];
+  const r = kind === 'win' ? row[2] : row[4];
+  if (!l && !r) return '';
+  return `좌 ${l} · 우 ${r}`;
+}
+/** 한 줄짜리 표기 — '업어치기 14회 (좌 4 · 우 10)' */
+function lrCounts(detail, tech, kind) {
+  const s = lrSideText(detail, tech, kind);
+  return s ? ` (${s})` : '';
+}
+function lrBadge(detail) {
+  const t = lrTendency(detail);
+  return t ? `<span class="lr-badge ${t.cls}">${esc(t.label)}</span>` : '';
+}
+function lrBar(detail) {
+  const t = lrTendency(detail);
+  if (!t) return '';
+  return `<div class="lr-bar" title="좌 ${t.lp}% · 우 ${t.rp}%">` +
+    `<i class="l" style="width:${t.lp}%">${t.lp >= 18 ? `좌 ${t.lp}%` : ''}</i>` +
+    `<i class="r" style="width:${t.rp}%">${t.rp >= 18 ? `우 ${t.rp}%` : ''}</i></div>`;
 }
 
 /* ---------------------------------------------------------------- 대회 전 기준(as-of)
@@ -766,7 +852,8 @@ function refreshPickCard(side) {
   const seasonTxt = sG ? `${seasonYear()} ${p.sw}승${p.sl}패` : `${seasonYear()} 기록 없음`;
   const careerTxt = p.w == null ? '통산 기록 없음' : `통산 ${p.w}승${p.l}패`;
   metaEl.innerHTML = `<span class="pm-1">${esc([p.t || '', p.lv || ''].filter(Boolean).join(' · '))}</span>` +
-    `<span class="pm-2">${esc(seasonTxt)} · ${esc(careerTxt)}</span>`;
+    `<span class="pm-2">${esc(seasonTxt)} · ${esc(careerTxt)}</span>` +
+    lrBadge(DATA.details[idx]);
   btn.classList.remove('empty');
 }
 
@@ -802,6 +889,7 @@ async function runMatchup() {
   const asOf = state.asOf;
   const r = predict(aIdx, bIdx, aD, bD, asOf);
   const A = pIdx(aIdx) || {}, B = pIdx(bIdx) || {};
+  refreshPickCard('A'); refreshPickCard('B');   // 상세가 도착했으니 좌/우 성향 배지도 다시 그린다
 
   $('#gA').textContent = `A · ${A.n || ''}`;
   $('#gB').textContent = `${B.n || ''} · B`;
@@ -892,16 +980,44 @@ async function runMatchup() {
   window.__lastPred = r;
 }
 
+/** 주특기 카드 위의 좌/우 성향 요약 — 두 선수를 나란히 */
+function renderLrSummary(aD, bD, A, B) {
+  const box = $('#lrSum');
+  if (!box) return;
+  const ta = lrTendency(aD), tb = lrTendency(bD);
+  box.innerHTML = '';
+  if (!ta && !tb) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  [[A, aD, 'a'], [B, bD, 'b']].forEach(([p, d, cls]) => {
+    const t = cls === 'a' ? ta : tb;
+    if (!t) return;
+    const row = el('div', `lr-item ${cls}`);
+    const counts = t.useGain
+      ? `득점 좌 ${t.gl} · 우 ${t.gr}`
+      : `실점 좌 ${t.ll} · 우 ${t.rr}`;
+    row.innerHTML = `<div class="lr-top"><span class="who">${esc(p.n || '')}</span>${lrBadge(d)}` +
+      `<span class="lr-basis">${t.useGain ? '던지는 기술' : '실점'} ${t.basis}회 기준</span></div>` +
+      lrBar(d) +
+      `<div class="lr-num">${esc(counts)}` +
+      (t.gain && t.loss ? ` · 실점 좌 ${t.ll} · 우 ${t.rr}` : '') + `</div>`;
+    box.appendChild(row);
+  });
+  const tip = el('p', 'lr-tip',
+    '누르기·조르기·되치기 등 굳히기 기술은 전산망이 좌/우를 나누지 않아 비율에서 빠집니다.');
+  box.appendChild(tip);
+}
+
 function renderTech(aD, bD, A, B, r) {
   const cols = $('#techCols');
   cols.innerHTML = '';
+  renderLrSummary(aD, bD, A, B);
   const aWin = (aD?.skills?.win || []).slice(0, 5);
   const bLoss = (bD?.skills?.loss || []).slice(0, 5);
   const bWin = (bD?.skills?.win || []).slice(0, 5);
   const aLoss = (aD?.skills?.loss || []).slice(0, 5);
 
   const maxOf = (arr) => Math.max(1, ...arr.map((x) => x[1]));
-  function col(title, who, cls, rows, color) {
+  function col(title, who, cls, rows, color, detail, kind) {
     const wrap = el('div', `tech-col ${cls}`);
     wrap.appendChild(el('h4', '', `<span class="who">${esc(who)}</span><span class="ttl">${esc(title)}</span>`));
     if (!rows.length) {
@@ -911,21 +1027,24 @@ function renderTech(aD, bD, A, B, r) {
     const mx = maxOf(rows);
     rows.forEach(([t, n]) => {
       const line = el('div', 'tech-line');
+      // 좌/우 기술 기록이 있으면 각 기술 아래에 '좌 4 · 우 10'을 작게 붙인다
+      const lrc = lrSideText(detail, t, kind);
       line.innerHTML = `<span class="tname">${esc(t)}</span><span class="tn">${n}</span>` +
-        `<span class="tbar"><i style="width:${Math.round(n / mx * 100)}%;background:${color}"></i></span>`;
+        `<span class="tbar"><i style="width:${Math.round(n / mx * 100)}%;background:${color}"></i></span>` +
+        (lrc ? `<span class="lr-sub">${esc(lrc)}</span>` : '');
       wrap.appendChild(line);
     });
     return wrap;
   }
-  cols.appendChild(col('득점 Top5', A.n || '', 'a', aWin, 'linear-gradient(90deg,#0369a1,#38bdf8)'));
-  cols.appendChild(col('실점 취약 Top5', B.n || '', 'b', bLoss, 'linear-gradient(90deg,#9f1239,#fb7185)'));
+  cols.appendChild(col('득점 Top5', A.n || '', 'a', aWin, 'linear-gradient(90deg,#0369a1,#38bdf8)', aD, 'win'));
+  cols.appendChild(col('실점 취약 Top5', B.n || '', 'b', bLoss, 'linear-gradient(90deg,#9f1239,#fb7185)', bD, 'loss'));
 
   // 교차 분석: A의 실점 취약 / B의 득점
   const cross = el('div', 'tech-cross');
   cross.appendChild(el('h4', 'cross-h', '교차 분석 — 상대가 노릴 곳'));
   const sub = el('div', 'tech-cols');
-  sub.appendChild(col('실점 취약 Top5', A.n || '', 'b', aLoss, 'linear-gradient(90deg,#9f1239,#fb7185)'));
-  sub.appendChild(col('득점 Top5', B.n || '', 'a', bWin, 'linear-gradient(90deg,#0369a1,#38bdf8)'));
+  sub.appendChild(col('실점 취약 Top5', A.n || '', 'b', aLoss, 'linear-gradient(90deg,#9f1239,#fb7185)', aD, 'loss'));
+  sub.appendChild(col('득점 Top5', B.n || '', 'a', bWin, 'linear-gradient(90deg,#0369a1,#38bdf8)', bD, 'win'));
   cross.appendChild(sub);
   cols.appendChild(cross);
 
@@ -1055,6 +1174,40 @@ function tacticsBlocks(side, ctx) {
   if (srYou >= 20) def += ` 상대는 패배 중 지도패 비중 ${srYou}% — 답답하게 잡기만 늘어지지 말고 계속 공격을 걸어 지도를 받아내세요.`;
   if (srMe >= 25) def += ` 반대로 내 패배 중 지도패 비중이 ${srMe}%로 높으니 소극적 운영·잡기 지연은 금물입니다.`;
   out.push(['🛡️ 조심할 경계 기술', def]);
+
+  /* 2-1) 좌/우 기술 전술 — 상대·나의 좌우 성향과 상대 실점 방향 */
+  const youT = lrTendency(youD), meT = lrTendency(meD);
+  const dir = [];
+  if (youT) {
+    if (youT.cls === 'both') {
+      dir.push(`상대는 <b>양쪽 기술 구사</b>(좌 ${youT.lp}% · 우 ${youT.rp}%, ${youT.basis}회) — 좌우 깃싸움을 모두 경계하고,
+        한쪽 깃을 막으면 반대 방향으로 뒤집힙니다.`);
+    } else if (youT.cls === 'right' || youT.cls === 'left') {
+      const strong = youT.cls === 'right' ? youT.rp : youT.lp;
+      const grip = youT.cls === 'right' ? '오른손 깃' : '왼손 깃';
+      dir.push(`상대 던지는 기술은 <b>${youT.cls === 'right' ? '우측' : '좌측'} ${strong}%</b> 편중 —
+        ${grip}을 먼저 차단하면 주특기 봉쇄가 됩니다.`);
+    } else if (!youT.useGain) {
+      dir.push(`상대 득점의 좌/우 기록은 없고 <b>실점</b> 기준 좌 ${youT.lp}% · 우 ${youT.rp}%입니다(좌우 판단은 보류).`);
+    } else {
+      dir.push(`상대 좌우 비율은 좌 ${youT.lp}% · 우 ${youT.rp}%로 한쪽으로 치우치지 않아 방향만으로는 읽기 어렵습니다.`);
+    }
+    if (youT.ll + youT.rr >= 3) {
+      const lpp = Math.round((youT.ll * 100) / (youT.ll + youT.rr));
+      const rpp = 100 - lpp;
+      if (rpp >= 60) dir.push(`상대 <b>실점</b>은 우측 ${rpp}% — 공격 방향을 오른쪽으로 잡으면 실점이 몰립니다.`);
+      else if (lpp >= 60) dir.push(`상대 <b>실점</b>은 좌측 ${lpp}% — 왼쪽 방향 공격이 실점으로 이어집니다.`);
+      else dir.push(`상대 실점은 좌 ${lpp}% · 우 ${rpp}%로 좌우 모두 열려 있습니다.`);
+    }
+  }
+  if (meT && meT.cls !== 'mix') {
+    dir.push(`내 기술은 ${meT.cls === 'both' ? '양쪽 구사' : meT.cls === 'right' ? `우측 ${meT.rp}%` : `좌측 ${meT.lp}%`}` +
+      ` — ${meT.cls === 'both' ? '상대가 한쪽 깃을 막으면 반대 방향으로 바로 전환하세요' : `상대가 그 방향 깃을 차단해 오면 반대 방향 기술을 준비하세요`}.`);
+  }
+  if (!dir.length) {
+    dir.push('전산망에 좌/우 기술 기록이 없어 방향 전술은 생략합니다(누르기·되치기는 좌/우 구분 없음).');
+  }
+  out.push(['🔄 좌우 기술 전술', dir.join(' ')]);
 
   /* 3) 경기 운영 · 승부처 — 승리 방식·맞대결·현장 메모 */
   const mp = methodProfile(me), ymp = methodProfile(you);
@@ -2177,22 +2330,36 @@ async function openPlayer(idx, opts = {}) {
   if (d && d.skills && (d.skills.win.length || d.skills.loss.length)) {
     const sk = el('div', 'card');
     sk.innerHTML = '<h2 class="card-h">기술별 득실점 <span class="hint">iSkillResult</span></h2>';
-    const mk = (rows, cls, total) => {
+    // 좌/우 기술 성향 — 비율 바 + 성향 배지
+    const lt = lrTendency(d);
+    if (lt) {
+      const box = el('div', 'lr-detail');
+      box.innerHTML = `<div class="lr-top"><span class="lr-cap">좌/우 기술 성향</span>${lrBadge(d)}` +
+        `<span class="lr-basis">${lt.useGain ? '던지는 기술' : '실점'} ${lt.basis}회 기준</span></div>` +
+        lrBar(d) +
+        `<div class="lr-num">득점 좌 ${lt.gl} · 우 ${lt.gr} / 실점 좌 ${lt.ll} · 우 ${lt.rr}</div>`;
+      sk.appendChild(box);
+    }
+    const mk = (rows, cls, total, kind) => {
       const wrap = el('div', 'skill-bars');
       const mx = Math.max(1, ...rows.map((r) => r[1]));
       rows.slice(0, 8).forEach(([t, n]) => {
+        const lrc = lrSideText(d, t, kind);
         wrap.appendChild(el('div', `sb ${cls}`,
-          `<span class="t">${esc(t)}</span><span class="bar"><i style="width:${n / mx * 100}%"></i></span><span class="n">${n}</span>`));
+          `<span class="t">${esc(t)}</span>` +
+          `<span class="bar"><i style="width:${n / mx * 100}%"></i></span><span class="n">${n}</span>` +
+          (lrc ? `<span class="lr-sub">${esc(lrc)}</span>` : '')));
       });
       if (!rows.length) wrap.appendChild(el('p', 'none-txt', '기록 없음'));
       return wrap;
     };
     sk.appendChild(el('h3', 'mini-h sideA-t', `득점 ${d.skills.wt}회`));
-    sk.appendChild(mk(d.skills.win, 'win'));
+    sk.appendChild(mk(d.skills.win, 'win', d.skills.wt, 'win'));
     const t2 = el('h3', 'mini-h sideB-t', `실점 ${d.skills.lt}회`);
     t2.style.marginTop = '10px';
     sk.appendChild(t2);
-    sk.appendChild(mk(d.skills.loss, 'loss'));
+    sk.appendChild(mk(d.skills.loss, 'loss', d.skills.lt, 'loss'));
+    if (lt) sk.appendChild(el('p', 'lr-tip', '누르기·조르기·되치기 등 굳히기 기술은 좌/우 구분이 없어 비율 계산에서 빠집니다.'));
     box.appendChild(sk);
   } else {
     const sk = el('div', 'card');

@@ -15,8 +15,8 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<meta name="app-version" content="13">
-<link rel="stylesheet" href="app.css?v=13">
+<meta name="app-version" content="14">
+<link rel="stylesheet" href="app.css?v=14">
 </head>
 <body>
 <div id="app">
@@ -24,7 +24,7 @@
     <div class="brand">
       <span class="logo" aria-hidden="true">🥋</span>
       <div class="brand-txt">
-        <h1>유도 승자예측 <span id="appVer" class="ver">v13</span></h1>
+        <h1>유도 승자예측 <span id="appVer" class="ver">v14</span></h1>
         <p id="syncline">전산망 동기화 중…</p>
       </div>
     </div>
@@ -93,6 +93,7 @@
 
         <div class="card">
           <h2 class="card-h">주특기 &amp; 상대 약점 <span class="hint" id="techHint">전산망 기술별 득실점</span></h2>
+          <div id="lrSum" class="lr-sum hidden"></div>
           <div class="tech-cols" id="techCols"></div>
           <div id="techMatch" class="tech-match"></div>
         </div>
@@ -202,6 +203,6 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=14"></script>
 </body>
 </html>
