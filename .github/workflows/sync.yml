@@ -36,7 +36,8 @@ jobs:
         run: |
           ARGS=""
           if [ "${{ inputs.mode }}" = "full" ]; then ARGS="--full"; fi
-          python scripts/sync_sportsdiary.py $ARGS
+          # 상세 파일(기술·입상)이 없는 선수는 실행 시간 예산(10분) 안에서 이어서 채운다.
+          python scripts/sync_sportsdiary.py $ARGS --fill-details --detail-budget 600 --workers 8
 
       - name: Commit data changes
         run: |
