@@ -1136,7 +1136,9 @@ function renderBracket(level) {
     const shown = arr.map((s, i) => ({ s, i })).filter(({ s }) => s.actual || s.left || s.right);
     if (!shown.length) continue;
     const col = el('div', 'round-col');
-    const done = level.matches.filter((m) => m.round === r && m.winner && !m.bye).length;
+    // 같은 슬롯에 기록이 여러 건이어도 한 경기이므로 슬롯(matchIndex) 기준으로 센다('2/1' 방지)
+    const done = new Set(level.matches.filter((m) => m.round === r && m.winner && !m.bye)
+      .map((m) => String(m.matchIndex))).size;
     const byeN = arr.filter((x) => x && (x.actual && x.actual.bye || (x.pred && x.pred.bye))).length;
     const byes = byeN || (arr.length - shown.length);
     col.appendChild(el('div', 'round-head',
@@ -1319,7 +1321,12 @@ function actualMedals(level) {
   const R = level.rounds;
   const out = { gold: null, silver: null, bronze: [], decided: 0 };
   const matches = level.matches || [];
-  const final = matches.find((m) => m.round === R && !m.bye && m.winner) || null;
+  // 같은 라운드·슬롯에 기록이 여러 건이면(전산망이 경기 전 자리표시자를 먼저 넣어 둔 경우)
+  // 실제로 치른 경기(양쪽 실제 선수·부전 아님)를 결승으로 본다.
+  const finals = matches.filter((m) => m.round === R && !m.bye && m.winner);
+  const final = finals.find(isRealMatch)
+    || finals.find((m) => !matchHasPlaceholder(m))
+    || finals[0] || null;
   const upcoming = levelUpcoming(level);
   const unfinished = levelUnfinished(level);
   const realFinal = isRealMatch(final);
@@ -1335,13 +1342,18 @@ function actualMedals(level) {
     }
   }
   if (R >= 2) {
+    const taken = new Set([out.gold && out.gold.idx, out.silver && out.silver.idx]
+      .filter(Boolean).map(String));
     matches
       .filter((m) => m.round === R - 1 && !m.bye && m.winner && (isRealMatch(m) || (!upcoming && !unfinished)))
       .sort((a, b) => a.matchIndex - b.matchIndex)
       .slice(0, 2)
       .forEach((m) => {
         const l = m.winner === 'L' ? m.right : m.left;
-        if (l && (l.idx || l.name) && !isNoShow(l.name)) { out.bronze.push({ idx: l.idx, name: l.name }); out.decided += 1; }
+        if (!l || !(l.idx || l.name) || isNoShow(l.name) || taken.has(String(l.idx))) return;
+        out.bronze.push({ idx: l.idx, name: l.name });
+        taken.add(String(l.idx));
+        out.decided += 1;
       });
   }
   return out;
