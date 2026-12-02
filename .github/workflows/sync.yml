@@ -1,0 +1,76 @@
+name: sync-sportsdiary
+
+# 스포츠다이어리 유도 전산망 → data/*.json
+#  · 30분마다(quick): 진행 중·최근 대회의 대진표·경기 결과만 빠르게 증분 수집 (1~3분)
+#  · 6시간마다(full) : 상세 보강(--fill-details)까지 (KST 03:15·09:15·15:15·21:15)
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+    - cron: '15 0,6,12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '수집 모드 (quick | incremental | full)'
+        type: choice
+        options: [quick, incremental, full]
+        default: quick
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sportsdiary-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Resolve mode
+        id: mode
+        run: |
+          MODE="${{ inputs.mode }}"
+          if [ -z "$MODE" ]; then
+            if [ "${{ github.event.schedule }}" = "15 0,6,12,18 * * *" ]; then MODE="full"; else MODE="quick"; fi
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
+      - name: Sync sportsdiary → data/*.json
+        run: |
+          set -e
+          MODE="${{ steps.mode.outputs.mode }}"
+          echo "수집 모드: $MODE"
+          case "$MODE" in
+            quick)
+              # 진행 중 대회만: 대진·결과 증분, 선수 상세 수집 없음
+              python scripts/sync_sportsdiary.py --quick --level-workers 6
+              ;;
+            full)
+              python scripts/sync_sportsdiary.py --full --fill-details --detail-budget 600 --workers 8
+              ;;
+            *)
+              python scripts/sync_sportsdiary.py --fill-details --detail-budget 600 --workers 8
+              ;;
+          esac
+
+      - name: Commit data changes
+        run: |
+          git config user.name "judo-sync-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "변화 없음 — 커밋 생락"
+          else
+            git commit -m "chore(data): 전산망 동기화 $(date -u +%Y-%m-%dT%H:%MZ)"
+            git pull --rebase --autostash origin main || true
+            git push
+          fi
