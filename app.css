@@ -125,8 +125,9 @@ select, input { font: inherit; color: inherit; }
 }
 .pick-body.empty .pick-name { color: var(--dim); font-size: 14.5px; font-weight: 700; }
 .pick-meta {
-  display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.35;
+  overflow: hidden;
 }
 .vs-badge {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);

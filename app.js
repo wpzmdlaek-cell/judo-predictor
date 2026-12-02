@@ -376,7 +376,7 @@ function refreshPickCard(side) {
   }
   const p = pIdx(idx) || {};
   nameEl.textContent = p.n || idx;
-  metaEl.textContent = `${[p.t || '', p.lv || ''].filter(Boolean).join(' · ')} · ${recText(p)}`;
+  metaEl.textContent = `${[p.t || '', p.lv || ''].filter(Boolean).join(' · ')} · ${p.w == null ? '기록 없음' : `${p.w}승${p.l}패`}`;
   btn.classList.remove('empty');
 }
 
