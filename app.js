@@ -1471,13 +1471,58 @@ function levelOrder(lv) {
   return (m[1] === '+' ? 1000 : 0) + parseInt(m[2], 10);
 }
 
-/** 선택한 종별에 실제로 선수가 있는 체급 목록 (eliteOnly: 생활체육 전적만 있는 선수 제외) */
+/* 대한유도회 공인 엘리트 정규 체급 — 생활체육·시·도 대회에서 임의로 생긴 비공인 체급은
+   체급 칩과 랭킹에서 제외한다. (학년별 종별은 같은 연령대의 정규 체급을 적용) */
+const ELITE_LEVELS = {
+  '21001': ['-45kg', '-48kg', '-51kg', '-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '+90kg'],
+  '21002': ['-42kg', '-45kg', '-48kg', '-52kg', '-57kg', '-63kg', '-70kg', '+70kg'],
+  '31001': ['-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '-100kg', '+100kg'],
+  '31002': ['-48kg', '-52kg', '-57kg', '-63kg', '-70kg', '-78kg', '+78kg'],
+  '11001': ['-32kg', '-36kg', '-42kg', '-48kg', '-54kg', '-60kg', '-66kg', '+66kg'],
+  '11002': ['-32kg', '-36kg', '-42kg', '-48kg', '-54kg', '+54kg'],
+  '41001': ['-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '-100kg', '+100kg'],
+  '51001': ['-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '-100kg', '+100kg'],
+  '51003': ['-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '-100kg', '+100kg'],
+  '41002': ['-48kg', '-52kg', '-57kg', '-63kg', '-70kg', '-78kg', '+78kg'],
+  '51002': ['-48kg', '-52kg', '-57kg', '-63kg', '-70kg', '-78kg', '+78kg'],
+  '51004': ['-48kg', '-52kg', '-57kg', '-63kg', '-70kg', '-78kg', '+78kg'],
+  // 학년별 종별
+  '21011': ['-45kg', '-48kg', '-51kg', '-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '+90kg'],
+  '21012': ['-45kg', '-48kg', '-51kg', '-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '+90kg'],
+  '21013': ['-45kg', '-48kg', '-51kg', '-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '+90kg'],
+  '21014': ['-45kg', '-48kg', '-51kg', '-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '+90kg'],
+  '31011': ['-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '-100kg', '+100kg'],
+  '31012': ['-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '-100kg', '+100kg'],
+  '31013': ['-55kg', '-60kg', '-66kg', '-73kg', '-81kg', '-90kg', '-100kg', '+100kg'],
+  '11015': ['-32kg', '-36kg', '-42kg', '-48kg', '-54kg', '-60kg', '-66kg', '+66kg'],
+  '11016': ['-32kg', '-36kg', '-42kg', '-48kg', '-54kg', '+54kg'],
+};
+
+/** 종별의 공인 체급 목록 (모르는 종별·생활체육부는 null → 제한 없음) */
+function eliteLevelList(code) {
+  return ELITE_LEVELS[code] || null;
+}
+
+
+/** 선택한 종별에 실제로 선수가 있는 체급 목록 (eliteOnly: 생활체육 전적만 있는 선수 제외,
+    공인 정규 체급만) */
 function levelsOfDivision(code, eliteOnly) {
   const cnt = {};
+  const allowed = eliteLevelList(code);
   Object.keys(DATA.players).forEach((i) => {
     const p = DATA.players[i];
-    if (!p || !p.n || !p.lv || p.tg !== code) return;
+    if (!p || !p.n || !p.tg || p.tg !== code) return;
     if (eliteOnly && !isElitePlayer(p)) return;
+    if (eliteOnly && p.lvst) {
+      // 시즌(2026) 엘리트 기록이 있는 체급마다 센다 — 한 선수가 여러 체급에 오를 수 있다
+      Object.keys(p.lvst).forEach((lv) => {
+        if (allowed && !allowed.includes(lv)) return;
+        cnt[lv] = (cnt[lv] || 0) + 1;
+      });
+      return;
+    }
+    if (!p.lv) return;
+    if (allowed && !allowed.includes(p.lv)) return;   // 비공인 체급(-52kg 남중 등) 제외
     cnt[p.lv] = (cnt[p.lv] || 0) + 1;
   });
   return Object.keys(cnt)
@@ -1490,10 +1535,19 @@ function isRecreationalDivision(code) {
   return /생활체육/.test(divisionName(code) || '');
 }
 
-/** 엘리트 선수인가 — 생활체육 대회 기록만 있는 선수(el=0)는 랭킹 후보에서 빠진다.
+/** 엘리트 선수인가 — 당해 시즌 전국 엘리트 출전 기록이 없으면(el=0) 랭킹 후보에서 빠진다.
     (el 필드가 없는 예전 players.json은 전원 포함으로 처리) */
 function isElitePlayer(p) {
   return !!p && p.el !== 0;
+}
+
+/** 공인 정규 체급 선수인가 — 생활체육·시·도 대회에서 생긴 비공인 체급(-52kg 남중 등)은 랭킹에서 빠진다 */
+function isOfficialLevelPlayer(p) {
+  if (!p) return false;
+  const allowed = eliteLevelList(p.tg);
+  if (!allowed) return true;
+  if (p.lvst && Object.keys(p.lvst).length) return Object.keys(p.lvst).some((lv) => allowed.includes(lv));
+  return allowed.includes(p.lv);
 }
 
 /** 체급 선택 칩 — 종별을 고를 때만 보인다(전체 종별은 통합 랭킹) */
@@ -1530,9 +1584,18 @@ function fallbackRank(p) {
   return Math.round(100 * (0.42 * smoothedRate(p) + 0.18 * vol) * sample * 10) / 10;
 }
 const rankScoreOf = (p) => (p && p.rk != null ? p.rk : fallbackRank(p));
+/** 통산(참고용) 점수 — 생활체육부 종별 랭킹에 쓴다 */
+const allScoreOf = (p) => (p && p.rka != null ? p.rka : rankScoreOf(p));
+const gamesOf = (p) => ((p && p.w) || 0) + ((p && p.l) || 0);
 const byRank = (x, y) => rankScoreOf(DATA.players[y]) - rankScoreOf(DATA.players[x])
-  || (((DATA.players[y].w || 0) + (DATA.players[y].l || 0)) - ((DATA.players[x].w || 0) + (DATA.players[x].l || 0)))
+  || (((DATA.players[y].sw || 0) + (DATA.players[y].sl || 0)) - ((DATA.players[x].sw || 0) + (DATA.players[x].sl || 0)))
+  || gamesOf(DATA.players[y]) - gamesOf(DATA.players[x])
   || String(DATA.players[x].n || '').localeCompare(String(DATA.players[y].n || ''));
+const byRankAll = (x, y) => allScoreOf(DATA.players[y]) - allScoreOf(DATA.players[x])
+  || gamesOf(DATA.players[y]) - gamesOf(DATA.players[x])
+  || String(DATA.players[x].n || '').localeCompare(String(DATA.players[y].n || ''));
+/** 랭킹 기준 시즌 연도 (2026) */
+const seasonYear = () => (DATA.meta && DATA.meta.season) || 2026;
 
 function memoOf(idx) {
   try { return JSON.parse(localStorage.getItem('judo.memo.' + idx) || 'null'); } catch (e) { return null; }
@@ -1570,12 +1633,25 @@ function renderDbList() {
       const p = DATA.players[i];
       if (!p || !p.n) return false;
       if (isDiv && p.tg !== state.dbFilter) return false;
-      if (isDiv && lvSel !== 'all' && p.lv !== lvSel) return false;
-      // 생활체육 대회 기록만 있는 선수는 엘리트 랭킹에서 제외(생활체육부 종별은 그대로)
+      if (isDiv && lvSel !== 'all') {
+        if (eliteOnly) {
+          // 그 체급에서 이번 시즌 엘리트 경기를 뛴 선수만(체급별 독립 랭킹)
+          if (!(p.lvst && p.lvst[lvSel])) return false;
+        } else if (p.lv !== lvSel) return false;
+      }
+      // 당해 시즌 엘리트 출전 기록이 없는 선수·비공인 체급 선수는 랭킹에서 제외(생활체육부 종별은 그대로)
       if (eliteOnly && !isElitePlayer(p)) return false;
+      if (eliteOnly && !isOfficialLevelPlayer(p)) return false;
       return true;
     });
-    ids.sort(byRank);
+    const scoreAt = (i) => {
+      const p = DATA.players[i];
+      if (!eliteOnly) return allScoreOf(p);
+      return (lvSel !== 'all' && p.lvst && p.lvst[lvSel]) ? p.lvst[lvSel].rk : rankScoreOf(p);
+    };
+    ids.sort((a, b) => scoreAt(b) - scoreAt(a)
+      || ((DATA.players[b].sw || 0) + (DATA.players[b].sl || 0)) - ((DATA.players[a].sw || 0) + (DATA.players[a].sl || 0))
+      || String(DATA.players[a].n || '').localeCompare(String(DATA.players[b].n || '')));
     ids = ids.slice(0, 20);        // 랭킹 Top 20
     ranked = ids.length > 0;
   }
@@ -1587,8 +1663,9 @@ function renderDbList() {
     } else {
       const label = isDiv ? `${divisionName(state.dbFilter) || ''} ${lvSel !== 'all' ? '· ' + lvSel : '· 전체 체급'}` : '전체 종별';
       const eliteOnly = state.dbFilter === 'all' || !isRecreationalDivision(state.dbFilter);
-      head.innerHTML = `랭킹 <b>Top ${ids.length}</b> <span class="hint">${esc(label)} · ` +
-        `${eliteOnly ? '전국 엘리트 출전 선수 · ' : ''}입상 + 보정 승률 + 경기량</span>`;
+      head.innerHTML = eliteOnly
+        ? `<b>${seasonYear()} 시즌 랭킹</b> Top ${ids.length} <span class="hint">${esc(label)} · 전국 엘리트 성적 기준</span>`
+        : `랭킹 <b>Top ${ids.length}</b> <span class="hint">${esc(label)} · 통산 입상 + 보정 승률 + 경기량</span>`;
     }
     list.appendChild(head);
   }
@@ -1603,14 +1680,19 @@ function renderDbList() {
     const m = memoOf(idx);
     const row = el('div', 'p-row');
     const rk = i + 1;
+    const lvRow = (lvSel !== 'all' && p.lvst && p.lvst[lvSel]) ? p.lvst[lvSel] : null;
+    const rowW = lvRow ? (lvRow.w || 0) : (p.sw || 0);
+    const rowL = lvRow ? (lvRow.l || 0) : (p.sl || 0);
+    const rowScore = lvRow ? lvRow.rk : (isRecreationalDivision(state.dbFilter) ? allScoreOf(p) : rankScoreOf(p));
     const rankHtml = ranked ? `<div class="rank${rk <= 3 ? ' r' + rk : ''}">${rk <= 3 ? ['🥇', '🥈', '🥉'][rk - 1] : rk}</div>` : '';
     const divLabel = isDiv ? (divisionName(state.dbFilter) || p.div || '') : (p.div || '');
     row.innerHTML = `${rankHtml}<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
       <div class="info"><div class="n">${esc(p.n)} ${m ? '<span style="font-size:10px;color:#f6c445">✎메모</span>' : ''}
       ${m && m.grip ? `<span style="font-size:10px;color:#38bdf8">${m.grip === 'right' ? '우잡기' : '좌잡기'}</span>` : ''}</div>
-      <div class="m">${esc([p.t, divLabel, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
-      <div class="rec"><div class="r">${p.w == null ? '—' : `${p.w}승${p.l}패`}</div>
-      <div class="s">${p.rate != null ? `승률 ${p.rate}%` : '기록 없음'}${ranked ? ` · ${rankScoreOf(p)}점` : ''}</div></div>`;
+      <div class="m">${esc([p.t, divLabel, lvSel !== 'all' ? lvSel : p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
+      <div class="rec"><div class="r">${ranked ? `${seasonYear()} ${rowW}승${rowL}패` : (p.w == null ? '—' : `${p.w}승${p.l}패`)}</div>
+      <div class="s">${ranked ? ((rowW + rowL) ? `승률 ${Math.round(rowW * 100 / (rowW + rowL))}%` : '시즌 전적 없음') + ` · ${rowScore}점`
+        : (p.rate != null ? `승률 ${p.rate}%` : '기록 없음')}</div></div>`;
     row.onclick = () => openPlayer(idx);
     list.appendChild(row);
   });
