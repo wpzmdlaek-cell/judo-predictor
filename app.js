@@ -458,15 +458,21 @@ function assignPlayer(side, idx) {
   runMatchup();
 }
 
+/* 1:1 매치업도 계산이 끝난 뒤 늦게 도착한 이전 결과가 화면을 덮어쓰지 않게 요청 토큰을 쓴다 */
+let matchupReq = 0;
+
 async function runMatchup() {
+  const req = ++matchupReq;
+  const aIdx = state.A, bIdx = state.B;
   const body = $('#matchupBody'), empty = $('#matchupEmpty');
-  if (!state.A || !state.B) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
+  if (!aIdx || !bIdx) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
   body.classList.remove('hidden'); empty.classList.add('hidden');
   body.style.opacity = '.45';
-  const [aD, bD] = await Promise.all([getDetail(state.A), getDetail(state.B)]);
+  const [aD, bD] = await Promise.all([getDetail(aIdx), getDetail(bIdx)]);
+  if (req !== matchupReq || aIdx !== state.A || bIdx !== state.B) return;
   body.style.opacity = '';
-  const r = predict(state.A, state.B, aD, bD);
-  const A = pIdx(state.A) || {}, B = pIdx(state.B) || {};
+  const r = predict(aIdx, bIdx, aD, bD);
+  const A = pIdx(aIdx) || {}, B = pIdx(bIdx) || {};
 
   $('#gA').textContent = `A · ${A.n || ''}`;
   $('#gB').textContent = `${B.n || ''} · B`;
@@ -528,10 +534,10 @@ async function runMatchup() {
       `<span class="a">${r.h2h.aw}</span><small>승</small><span style="color:#3d4f6b">:</span>` +
       `<small>승</small><span class="b">${r.h2h.bw}</span>`));
     r.h2h.list.forEach((m) => {
-      const win = m.w === state.A ? A.n : B.n;
+      const win = m.w === aIdx ? A.n : B.n;
       hb.appendChild(el('div', 'h2h-line',
         `<span class="d">${esc((m.d || '').slice(2))}</span>` +
-        `<span class="who ${m.w === state.A ? 'win' : ''}">${esc(win)}</span>` +
+        `<span class="who ${m.w === aIdx ? 'win' : ''}">${esc(win)}</span>` +
         `<span style="color:#4b5d7a;font-size:10.5px">${esc(m.r || '')} ${esc(m.m || '')}</span>` +
         `<span class="mth">${esc(shortT(m.t))}</span>`));
     });
