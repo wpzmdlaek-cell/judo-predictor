@@ -1,0 +1,41 @@
+name: deploy-v15
+
+# 1회용 워크플로(수동 실행 전용): base64 조각 6개를 합쳐 v15 프론트엔드 파일을 적용하고
+# 조각·테스트 파일·이 워크플로 자신을 지운 뒤 main 에 커밋·푸시합니다.
+on:
+  workflow_dispatch:
+
+  permissions:
+    contents: write
+
+    jobs:
+      apply:
+          runs-on: ubuntu-latest
+              steps:
+                    - uses: actions/checkout@v4
+                            with:
+                                      fetch-depth: 0
+
+                                            - name: Apply v15 payload
+                                                    run: |
+                                                              set -e
+                                                                        ls -la v15-payload.b64.*
+                                                                                  cat v15-payload.b64.aa v15-payload.b64.ab v15-payload.b64.ac v15-payload.b64.ad v15-payload.b64.ae v15-payload.b64.af > /tmp/all.b64
+                                                                                            base64 -d /tmp/all.b64 > /tmp/v15.tar.gz
+                                                                                                      tar -tzf /tmp/v15.tar.gz
+                                                                                                                tar -xzf /tmp/v15.tar.gz
+                                                                                                                          rm -f v15-payload.b64.aa v15-payload.b64.ab v15-payload.b64.ac v15-payload.b64.ad v15-payload.b64.ae v15-payload.b64.af
+                                                                                                                                    rm -f upload_test.txt .github/workflows/deploy-v15.yml .github/workflows/deploy-v15b.yml
+                                                                                                                                              git config user.name "github-actions[bot]"
+                                                                                                                                                        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                                                                                                                                                                  git add -A
+                                                                                                                                                                            git commit -m "deploy(v15): 대문(홈) 히어로 이미지 · 3개 카테고리 카드 · 응원 문구"
+                                                                                                                                                                                      git pull --rebase origin main
+                                                                                                                                                                                                git push origin HEAD:main
+                                                                                                                                                                                                
+                                                                                                                                                                                                      - name: Summary
+                                                                                                                                                                                                              run: |
+                                                                                                                                                                                                                        echo "버전:" && grep -o 'v15' index.html | head -1
+                                                                                                                                                                                                                                  echo "이미지:" && ls -la assets/hero-judo.webp
+                                                                                                                                                                                                                                            echo "남은 조각:" && (ls v15-payload* 2>/dev/null || echo "없음(정리 완료)")
+                                                                                                                                                                                                                                            
