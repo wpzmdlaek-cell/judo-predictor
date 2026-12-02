@@ -56,9 +56,12 @@ jobs:
               ;;
             full)
               python scripts/sync_sportsdiary.py --full --fill-details --detail-budget 600 --workers 8
+              # 좌/우 기술(analysis-match-skill)이 비어 있는 선수만 채운다 — 새로 들어온 선수·실패분 보충
+              python scripts/sync_sportsdiary.py --lr-backfill --lr-budget 300 --workers 8 || true
               ;;
             *)
               python scripts/sync_sportsdiary.py --fill-details --detail-budget 600 --workers 8
+              python scripts/sync_sportsdiary.py --lr-backfill --lr-budget 300 --workers 8 || true
               ;;
           esac
 
