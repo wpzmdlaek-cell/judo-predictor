@@ -30,6 +30,9 @@ const state = {
   dbFilter: 'all',
   dbLevel: 'all',       // 선수 DB 체급 필터 ('all' = 전체 체급)
   dbOpen: null,
+  asOfCtx: null,    // 대진표에서 들어온 대회 컨텍스트 {gid,name,sdate}
+  asOf: null,       // 위 컨텍스트 중 '대회 전 기준' 예측이 켜져 있으면 같은 객체
+  tacSide: 'A',     // 상대 공략법 탭(어느 선수 기준으로 볼지)
   modal: null,       // 열려 있는 시트/상세 — {type:'picker',side} | {type:'dbdetail',idx}
 };
 
@@ -269,16 +272,19 @@ function recency(dateStr, now = Date.now()) {
   return 0.3;
 }
 
-/** 최근 입상 점수 — 전국 엘리트 대회 입상만 반영, 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다) */
-function formScore(detail) {
+/** 최근 입상 점수 — 전국 엘리트 대회 입상만 반영, 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다)
+    asOf(대회 전 기준)가 있으면 그 대회 시작일을 '지금'으로 놓고 최근성을 계산한다. */
+function formScore(detail, asOf) {
   let pts = 0, n = 0, gold = 0, silver = 0, bronze = 0, dropped = 0;
+  const now = asOf && asOf.sdate ? Date.parse(asOf.sdate + 'T00:00:00+09:00') : Date.now();
   for (const m of ((detail && detail.med) || [])) {
     const w = MEDAL_W[m.r];
     if (!w) continue;
     const t = eliteTournamentOf(m);
     if (!t) { dropped += 1; continue; }   // 생활체육·시도 대회·미수집 대회는 점수 미반영
     const date = t.lastGameDay || (m.y ? `${m.y}-07-01` : '');
-    pts += w * recency(date);
+    if (!beforeAsOf(m.g || t.id, medalDate(m) || date, asOf)) continue;   // as-of 이후 입상은 제외
+    pts += w * recency(date, now);
     n += 1;
     if (w === 3) gold += 1; else if (w === 2) silver += 1; else bronze += 1;
   }
@@ -287,9 +293,118 @@ function formScore(detail) {
     if (MEDAL_W[a.r] || !/8강|16강/.test(a.r || '')) continue;
     const t = eliteTournamentOf(a);
     if (!t) continue;
-    pts += 0.15 * recency(t.lastGameDay || (a.y ? `${a.y}-07-01` : ''));
+    if (!beforeAsOf(a.g || t.id, medalDate(a) || t.lastGameDay || '', asOf)) continue;
+    pts += 0.15 * recency(t.lastGameDay || (a.y ? `${a.y}-07-01` : ''), now);
   }
   return { norm: pts > 0 ? 1 - Math.exp(-pts / 4) : 0, pts, medals: n, gold, silver, bronze, dropped };
+}
+
+/* ---------------------------------------------------------------- 대회 전 기준(as-of)
+   이미 끝났거나 진행 중인 대회의 대진표를 예측할 때는 그 대회 '직전'까지의 기록만
+   써야 한다. 오늘 기준 누적 데이터를 그대로 쓰면 그 경기 자신의 결과(승/패)와 이후
+   대회 기록이 예측에 섞여 들어가 예측이 아니라 정답 맞히기가 된다.
+   - 전적: 상세 파일의 tours([[gid, 승, 패, 입상코드], ...])로 대회 단위 분리
+   - 입상: med/ach 를 대회 시작일로 필터
+   - 맞대결: h2h 경기의 날짜·대회ID로 필터(그 대회 당일 경기는 제외)
+   - 기술 통계(skills)·승리 방식(wm)은 전산망이 누적값만 주므로 시점 분리 불가 → 화면에 표기 */
+
+/** 대회 시작일(첫 경기일) — 없으면 마지막 경기일 */
+function tourStart(gid) {
+  const t = (DATA.tIndex || {})[gid];
+  if (!t) return '';
+  return String(t.sdate || t.lastGameDay || '').slice(0, 10);
+}
+
+/** 대회 ID → as-of 컨텍스트 */
+function asOfFor(gid) {
+  const t = (DATA.tIndex || {})[gid];
+  if (!t) return null;
+  const sdate = tourStart(gid);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(sdate)) return null;
+  return { gid: String(gid), name: t.name || '', sdate: sdate, year: t.year || null };
+}
+
+/** 그 기록이 as-of 기준일 '이전'인가 — 같은 대회(당일 포함)와 이후 기록은 제외 */
+function beforeAsOf(gid, date, asOf) {
+  if (!asOf || !asOf.sdate) return true;
+  if (gid && asOf.gid && String(gid) === String(asOf.gid)) return false;
+  const d = String(date || '').slice(0, 10) || (gid ? tourStart(gid) : '');
+  if (!d) return true;                 // 날짜를 모르는 기록은 버리지 않는다
+  return d < asOf.sdate;
+}
+
+/** 입상 기록의 시즌 연도 — 대회 ID의 연도를 우선(전산망 응답의 y가 비어 있는 경우가 많다) */
+function medalYear(m) {
+  if (!m) return '';
+  if (m.g && DATA.tIndex[m.g]) return String(DATA.tIndex[m.g].year || '');
+  if (m.n) {
+    const t = (DATA.tournaments || []).find((x) => x.name === m.n);
+    if (t) return String(t.year || '');
+  }
+  return String(m.y || '');
+}
+
+/** 시즌·통산 입상 개수 — {gold, silver, bronze} */
+function medalTally(list, year) {
+  const out = { gold: 0, silver: 0, bronze: 0 };
+  (list || []).forEach((m) => {
+    if (year && String(medalYear(m)) !== String(year)) return;
+    const r = String(m.r || '');
+    if (r.indexOf('금') >= 0) out.gold += 1;
+    else if (r.indexOf('은') >= 0) out.silver += 1;
+    else if (r.indexOf('동') >= 0) out.bronze += 1;
+  });
+  return out;
+}
+
+/** 입상 기록의 대회 날짜 — gid 우선, 없으면 대회명, 그것도 없으면 연도 말 */
+function medalDate(m) {
+  if (!m) return '';
+  if (m.g && DATA.tIndex[m.g]) return tourStart(m.g);
+  if (m.n) {
+    const t = (DATA.tournaments || []).find((x) => x.name === m.n);
+    if (t) return tourStart(t.id);
+    const map = (ELITE_MAP && ELITE_MAP.map) || {};
+    const e = Object.keys(map).map((k) => map[k]).find((x) => x.name === m.n);
+    if (e) return tourStart(e.id);
+  }
+  return m.y ? `${m.y}-12-31` : '';
+}
+
+/** as-of 시점의 선수 뷰(전적·입상·맞대결을 그 대회 이전 기록만으로)
+    detail을 넘기면 그것을 쓴다(테스트·대진표처럼 DATA.details 밖에서 계산할 때). */
+function asOfView(idx, asOf, detail) {
+  const p = pIdx(idx) || {};
+  const d = detail || DATA.details[idx] || null;
+  if (!asOf) return { p: p, detail: d, asOf: false };
+  if (!d) return { p: Object.assign({}, p, { w: 0, l: 0, rate: 0 }), detail: null, asOf: true, unknown: true };
+  const tours = d.tours || [];
+  if (!tours.length) return { p: p, detail: d, asOf: true, unknown: true };   // 구버전 상세 파일
+  let w = 0, l = 0, g = 0, s = 0, bz = 0, n = 0;
+  tours.forEach((r) => {
+    const gid = r[0], tw = r[1] || 0, tl = r[2] || 0, med = r[3] || 0;
+    if (!beforeAsOf(gid, tourStart(gid), asOf)) return;
+    w += tw; l += tl; n += 1;
+    if (med === 3) g += 1; else if (med === 2) s += 1; else if (med === 1) bz += 1;
+  });
+  const med = (d.med || []).filter((m) => beforeAsOf(m.g, medalDate(m), asOf));
+  const mm = medalTally(med, null);      // 입상 개수도 그 시점까지의 것만
+  const pv = Object.assign({}, p, {
+    w: w, l: l, rate: (w + l) ? Math.round(w * 100 / (w + l)) : 0,
+    g: mm.gold, s: mm.silver, bz: mm.bronze,
+  });
+  const ach = (d.ach || []).filter((a) => beforeAsOf(a.g, medalDate(a), asOf));
+  const h2h = {};
+  for (const k in (d.h2h || {})) {
+    const ms = ((d.h2h[k] || {}).m || []).filter((m) => beforeAsOf(m.g, m.d, asOf));
+    if (!ms.length) continue;
+    const wins = ms.filter((m) => String(m.w) === String(idx)).length;
+    h2h[k] = { w: wins, l: ms.length - wins, m: ms };
+  }
+  return {
+    p: pv, detail: Object.assign({}, d, { med: med, ach: ach, h2h: h2h }),
+    asOf: true, tours: n, games: w + l, medalsBefore: g + s + bz,
+  };
 }
 
 function shidoRate(p) {
@@ -317,30 +432,35 @@ function techOverlap(aWinList, bLossList) {
 }
 
 /* ---------------------------------------------------------------- prediction */
-function predict(aIdx, bIdx, aDetail, bDetail) {
-  const a = pIdx(aIdx) || {}, b = pIdx(bIdx) || {};
-  const aD = aDetail || {}, bD = bDetail || {};
-  const aKnown = !!aDetail, bKnown = !!bDetail;          // 상세 파일 유무
+function predict(aIdx, bIdx, aDetail, bDetail, asOf) {
+  const av = asOfView(aIdx, asOf, aDetail), bv = asOfView(bIdx, asOf, bDetail);
+  const a = av.p, b = bv.p;
+  const aD = (asOf ? av.detail : aDetail) || {};
+  const bD = (asOf ? bv.detail : bDetail) || {};
+  const aKnown = asOf ? !!(av.detail) : !!aDetail;
+  const bKnown = asOf ? !!(bv.detail) : !!bDetail;         // 상세 파일 유무
   const aHas = !!(aD.skills && aD.skills.win && aD.skills.win.length);
   const bHas = !!(bD.skills && bD.skills.win && bD.skills.win.length);
 
   const comp = [];
   // 1) 최근 입상 점수 — 양쪽 모두 입상 0건일 때만 비교 제외
-  const af = formScore(aDetail), bf = formScore(bDetail);
+  const af = formScore(aD, asOf), bf = formScore(bD, asOf);
   comp.push({
     key: 'form', label: '최근 입상 점수', w: 0.28,
     a: af.norm, b: bf.norm,
     muted: !(aKnown && bKnown) || !(af.medals || bf.medals),
     note: `금3·은2·동1점 × 최근성(전국 엘리트) · A ${af.medals}건${af.medals ? `(${fmtMedals(af)})` : ''} / ` +
       `B ${bf.medals}건${bf.medals ? `(${fmtMedals(bf)})` : ''}` +
-      (af.dropped + bf.dropped ? ` · 생활체육·시도 ${af.dropped + bf.dropped}건은 미반영` : ''),
+      (af.dropped + bf.dropped ? ` · 생활체육·시도 ${af.dropped + bf.dropped}건은 미반영` : '') +
+      (asOf ? ' · 대회 전까지의 입상만' : ''),
   });
   // 2) 통산 전적 — 무기록은 기본 25%에서 출발
   comp.push({
     key: 'record', label: '통산 전적(보정 승률)', w: 0.15,
     a: smoothedRate(a), b: smoothedRate(b),
     note: `${recText(a)} / ${recText(b)}` +
-      `${!hasRecord(a) || !hasRecord(b) ? ' · 무기록은 기본 25%' : ''}`,
+      `${!hasRecord(a) || !hasRecord(b) ? ' · 무기록은 기본 25%' : ''}` +
+      (asOf ? ` · 대회 전 수집 기록(${av.tours || 0}개 대회)` : ''),
   });
   // 3) 맞대결 — 경기 수가 적으면 가중치를 낮춘다(1경기 20%는 과하다)
   const h2h = (aD.h2h && aD.h2h[bIdx]) || (bD.h2h && bD.h2h[aIdx]) || null;
@@ -351,7 +471,8 @@ function predict(aIdx, bIdx, aDetail, bDetail) {
   comp.push({
     key: 'h2h', label: '맞대결 전적', w: meets ? 0.20 * clamp(0.55 + 0.15 * meets, 0, 1) : 0.20,
     a: h2hA, b: 1 - h2hA, muted: !meets,
-    note: meets ? `${aw}승 ${bw}패 (${meets}경기)` : '맞대결 기록 없음',
+    note: (meets ? `${aw}승 ${bw}패 (${meets}경기)` : '맞대결 기록 없음') +
+      (asOf ? ' · 이 대회 당일 경기는 제외' : ''),
   });
   // 4) 승리 방식(한판 결정력) — 표본 보정. 한쪽만 기록이 있으면 없는 쪽은 0(미검증)으로 반영해
   //    '기록 없음'이 면제처럼 이득을 보지 않게 한다.
@@ -361,10 +482,11 @@ function predict(aIdx, bIdx, aDetail, bDetail) {
     key: 'finish', label: '한판 결정력(승리 방식)', w: 0.10,
     a: amOk ? am.ippon : 0, b: bmOk ? bm.ippon : 0,
     muted: !(amOk || bmOk),
-    note: amOk
+    note: (amOk
       ? `A 한판 ${Math.round(am.ippon * 100)}%·절반 ${Math.round(am.waza * 100)}% (${am.wins}승) / ` +
         (bmOk ? `B 한판 ${Math.round(bm.ippon * 100)}%·절반 ${Math.round(bm.waza * 100)}% (${bm.wins}승)` : 'B 한판 기록 없음 → 0%')
-      : (bmOk ? `A 한판 기록 없음 → 0% / B 한판 ${Math.round(bm.ippon * 100)}% (${bm.wins}승)` : '양쪽 경기 기록 없음'),
+      : (bmOk ? `A 한판 기록 없음 → 0% / B 한판 ${Math.round(bm.ippon * 100)}% (${bm.wins}승)` : '양쪽 경기 기록 없음')) +
+      (asOf ? ' · 승리 방식은 전산망 누적' : ''),
   });
   // 5) 기술 상성 — 양쪽 기술 자료가 있을 때만. 표본(경기 수)이 적은 쪽이 있으면
   //    점수를 0.5(중립)로 수축해, 1~3경기짜리 선수의 작은 기록이 판을 뒤집지 못하게 한다.
@@ -405,7 +527,8 @@ function predict(aIdx, bIdx, aDetail, bDetail) {
   });
   const k = 4.6;
   const pA = clamp(logistic(k * D), 0.03, 0.97);
-  return { comp, pA, pB: 1 - pA, D, wsum, h2h: { aw, bw, meets, list: h2h?.m || [] }, ovA, ovB, aHas, bHas };
+  return { comp, pA, pB: 1 - pA, D, wsum, h2h: { aw, bw, meets, list: h2h?.m || [] },
+    ovA, ovB, aHas, bHas, asOf: asOf || null, view: { a: av, b: bv } };
 }
 
 function fmtMedals(f) {
@@ -416,8 +539,8 @@ function fmtMedals(f) {
  * 대진표용 예측 — 1:1 매치업(runMatchup)과 완전히 같은 predict()를 같은 입력으로 호출한다.
  * 상세 JSON은 drawBracket()에서 미리 로드해 DATA.details 캐시에 들어 있으므로 동기 호출이 가능하다.
  */
-function predictPA(aIdx, bIdx) {
-  const r = predict(aIdx, bIdx, DATA.details[aIdx] || null, DATA.details[bIdx] || null);
+function predictPA(aIdx, bIdx, asOf) {
+  const r = predict(aIdx, bIdx, DATA.details[aIdx] || null, DATA.details[bIdx] || null, asOf);
   return r.pA;
 }
 
@@ -433,6 +556,8 @@ function showTab(name) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
   if (name === 'bracket') renderBracketTab();
   if (name === 'db') renderDb();
+  // 1:1로 돌아올 때는 화면을 그대로 두지 않고 지금 기준(대회 전/오늘)으로 다시 계산한다
+  if (name === 'matchup' && state.A && state.B) runMatchup();
 }
 
 function setTab(name, opts = {}) {
@@ -464,6 +589,8 @@ function currentSnapshot(overrides) {
     gid: state.gid || null,
     divisionIdx: state.divisionIdx | 0,
     levelCode: state.levelCode || null,
+    asOfCtx: state.asOfCtx ? { ...state.asOfCtx } : null,
+    asOfOn: !!state.asOf,
     modal: state.modal ? { ...state.modal } : null,
     bx: state.tab === 'bracket' ? bracketScrollLeft() : 0,
     by: Math.round(window.scrollY || 0),
@@ -505,6 +632,8 @@ async function applySnapshot(st, req) {
   if (st.gid && DATA.tIndex[st.gid]) state.gid = st.gid;
   if (typeof st.divisionIdx === 'number') state.divisionIdx = st.divisionIdx;
   if (st.levelCode) state.levelCode = st.levelCode;
+  state.asOfCtx = st.asOfCtx ? { ...st.asOfCtx } : null;
+  state.asOf = st.asOfOn && state.asOfCtx ? state.asOfCtx : null;
   state.modal = wantModal;
 
   if (state.tab === 'bracket') {
@@ -512,8 +641,7 @@ async function applySnapshot(st, req) {
     if (req !== popReq) return;
     await bracketDrawPromise;
     if (req !== popReq) return;
-  } else if (state.tab === 'db') {
-    renderDb();
+  } else if (state.tab === 'db') {    renderDb();
     if (wantModal && wantModal.type === 'dbdetail') {
       await openPlayer(wantModal.idx, { fromPop: true });
       if (req !== popReq) return;
@@ -634,7 +762,11 @@ function refreshPickCard(side) {
   }
   const p = pIdx(idx) || {};
   nameEl.textContent = p.n || idx;
-  metaEl.textContent = `${[p.t || '', p.lv || ''].filter(Boolean).join(' · ')} · ${p.w == null ? '기록 없음' : `${p.w}승${p.l}패`}`;
+  const sG = (p.sw || 0) + (p.sl || 0);
+  const seasonTxt = sG ? `${seasonYear()} ${p.sw}승${p.sl}패` : `${seasonYear()} 기록 없음`;
+  const careerTxt = p.w == null ? '통산 기록 없음' : `통산 ${p.w}승${p.l}패`;
+  metaEl.innerHTML = `<span class="pm-1">${esc([p.t || '', p.lv || ''].filter(Boolean).join(' · '))}</span>` +
+    `<span class="pm-2">${esc(seasonTxt)} · ${esc(careerTxt)}</span>`;
   btn.classList.remove('empty');
 }
 
@@ -660,13 +792,15 @@ async function runMatchup() {
   const req = ++matchupReq;
   const aIdx = state.A, bIdx = state.B;
   const body = $('#matchupBody'), empty = $('#matchupEmpty');
+  renderAsOfBar();
   if (!aIdx || !bIdx) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
   body.classList.remove('hidden'); empty.classList.add('hidden');
   body.style.opacity = '.45';
   const [aD, bD] = await Promise.all([getDetail(aIdx), getDetail(bIdx)]);
   if (req !== matchupReq || aIdx !== state.A || bIdx !== state.B) return;
   body.style.opacity = '';
-  const r = predict(aIdx, bIdx, aD, bD);
+  const asOf = state.asOf;
+  const r = predict(aIdx, bIdx, aD, bD, asOf);
   const A = pIdx(aIdx) || {}, B = pIdx(bIdx) || {};
 
   $('#gA').textContent = `A · ${A.n || ''}`;
@@ -681,14 +815,24 @@ async function runMatchup() {
   const gap = Math.abs(r.pA - r.pB);
   const grade = gap > 0.28 ? '우세' : gap > 0.12 ? '근소 우세' : '접전';
   $('#verdictLine').innerHTML = `<span class="w">${esc(winner.n || '')}</span> 승리 예상 <span style="color:#63748f">·</span> ${grade} (${Math.round(winP * 100)}%)`;
-  $('#verdictSub').textContent = `${A.n} ${recText(A)} vs ${B.n} ${recText(B)} · 전산망 기록 기준`;
+  $('#verdictSub').textContent =
+    `${A.n} ${recText(asOf ? r.view.a.p : A)} vs ${B.n} ${recText(asOf ? r.view.b.p : B)} · ` +
+    (asOf ? `대회 전(${asOf.sdate}) 기준` : '전산망 기록 기준');
   const missTxt = $('#dataMissingNote');
   if (missTxt) {
     const miss = [];
     if (!aD) miss.push(A.n || 'A');
     if (!bD) miss.push(B.n || 'B');
-    missTxt.textContent = miss.length ? `${miss.join('·')} 선수는 전산망 상세 기록이 없습니다.` : '';
-    missTxt.classList.toggle('hidden', !miss.length);
+    const lines = [];
+    if (miss.length) lines.push(`${miss.join('·')} 선수는 전산망 상세 기록이 없습니다.`);
+    if (asOf) {
+      const thin = [];
+      if (r.view.a.unknown) thin.push(A.n || 'A');
+      if (r.view.b.unknown) thin.push(B.n || 'B');
+      if (thin.length) lines.push(`${thin.join('·')} 선수는 이 대회 이전 수집 기록이 없어 누적 기록으로 표시했습니다.`);
+    }
+    missTxt.innerHTML = lines.join(' ');
+    missTxt.classList.toggle('hidden', !lines.length);
   }
 
   // breakdown
@@ -720,6 +864,9 @@ async function runMatchup() {
 
   // skills
   renderTech(aD, bD, A, B, r);
+  const th = $('#techHint');
+  if (th) th.textContent = asOf ? '전산망 누적 · 시점 분리 불가' : '전산망 기술별 득실점';
+  renderTactics(aD, bD, A, B, r, aIdx, bIdx);
 
   // h2h
   const hb = $('#h2hBody');
@@ -796,8 +943,188 @@ function renderTech(aD, bD, A, B, r) {
   }).join(' · ');
 }
 
-function renderRecent(side, detail, p) {
-  const box = side === 'A' ? $('#recentA') : $('#recentB');
+/* ---------------------------------------------------------------- 대회 전 기준 배지 */
+const asOfActive = () => !!state.asOf;
+function dateLabel(d) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d || ''));
+  return m ? `${Number(m[2])}월 ${Number(m[3])}일` : String(d || '');
+}
+
+/** 1:1 화면 상단의 예측 기준 바 — 대진표에서 들어왔을 때만 보인다 */
+function renderAsOfBar() {
+  const bar = $('#asofBar');
+  if (!bar) return;
+  const ctx = state.asOfCtx;
+  if (!ctx) { bar.classList.add('hidden'); return; }
+  const on = asOfActive();
+  bar.classList.remove('hidden');
+  $('#asofName').textContent = shortT(ctx.name, 30) || '대회';
+  $('#asofDate').textContent = `${dateLabel(ctx.sdate)} 경기 시작 전`;
+  $('#asofOn').classList.toggle('on', on);
+  $('#asofOff').classList.toggle('on', !on);
+  $('#asofBadge').textContent = on ? '대회 전 기준 예측' : '오늘 전체 기준 예측';
+  $('#asofHint').textContent = on
+    ? '전적·입상·맞대결은 이 대회 시작 전까지 수집된 대회 기록만이라 통산 전적과 다를 수 있습니다 · 기술 통계는 전산망 누적'
+    : '오늘까지 누적된 전체 기록으로 계산 · 대회 전 기준으로 바꾸려면 왼쪽 버튼';
+}
+
+/* ---------------------------------------------------------------- 상대 공략법
+   두 선수의 실제 기술 분포(전산망 iSkillResult)·승리 방식·맞대결·현장 메모를 그대로
+   인용해 '이 선수를 어떻게 이길지'를 풀어 준다. 자료가 없는 항목은 지어내지 않고
+   있는 자료(전적·체급)만으로 간결히 안내한다. */
+let TACTICS = null;
+const tacSum = (list) => (list || []).reduce((s, x) => s + (x[1] || 0), 0);
+const tacPct = (n, total) => (total ? Math.round((n * 100) / total) : 0);
+function tacList(detail, key) {
+  const l = ((detail && detail.skills) || {})[key];
+  return (Array.isArray(l) ? l : []).filter((x) => x && x[0] && x[1] > 0);
+}
+/** 한글 조사 — 받침 유무로 '이/가', '을/를', '으로/로' 고르기 */
+function josa(word, pair) {
+  const c = String(word || '').trim().slice(-1);
+  const code = c.charCodeAt(0);
+  if (!(code >= 0xac00 && code <= 0xd7a3)) return pair[1];
+  const jong = (code - 0xac00) % 28;
+  if (jong === 0) return pair[1];
+  if (jong === 8 && pair[0] === '으로') return '로';   // ㄹ 받침은 '로'
+  return pair[0];
+}
+/** 받아치기·굳히기 계열 기술 — '먼저 걸기'가 아니라 '받아내기'로 설명해야 자연스럽다 */
+const TAC_COUNTER = /되치기|누르기|굳히기|조르기|받아/;
+
+function tacticsBlocks(side, ctx) {
+  const { aD, bD, A, B, r, aIdx, bIdx } = ctx;
+  const me = side === 'A' ? A : B, you = side === 'A' ? B : A;
+  const meD = side === 'A' ? aD : bD, youD = side === 'A' ? bD : aD;
+  const meIdx = side === 'A' ? aIdx : bIdx;
+  const meWin = tacList(meD, 'win'), meLoss = tacList(meD, 'loss');
+  const youWin = tacList(youD, 'win'), youLoss = tacList(youD, 'loss');
+  const out = [];
+
+  /* 1) 노릴 공격 루트 — 내 주득점 × 상대 실점 취약 */
+  const mine = {};
+  meWin.forEach(([t, n]) => { mine[t] = n; });
+  const hits = youLoss.filter(([t]) => mine[t])
+    .map(([t, n]) => ({ t, my: mine[t], your: n }))
+    .sort((x, y) => y.my * y.your - x.my * x.your);
+  let atk;
+  if (!meWin.length || !youLoss.length) {
+    atk = '전산망 기술 기록이 아직 적어 공격 루트를 특정하기 어렵습니다. 잡기 싸움에서 상대 잡기를 먼저 잡고, 첫 기술은 무리하지 말고 탐색전으로 상대 반응을 보세요.';
+  } else if (hits.length) {
+    const h = hits[0], h2 = hits.find((x) => x !== h);
+    const myTop = meWin[0];
+    if (TAC_COUNTER.test(h.t)) {
+      // 상대 실점 1위가 받아치기·굳히기 — '먼저 걸기'가 아니라 '받아내기'로 설명해야 맞다
+      atk = `내 최다 득점은 <b>${esc(myTop[0])}</b> ${myTop[1]}회` +
+        (myTop[0] !== h.t ? `, 상대 실점 상위와 겹치지는 않지만 ` : ', ') +
+        `상대 실점 1위가 <b>${esc(h.t)}</b> ${h.your}회(상대 실점의 ${tacPct(h.your, tacSum(youLoss))}%)입니다. ` +
+        `내 ${esc(h.t)} ${h.my}회를 살려 상대가 먼저 걸어오는 기술을 받아치는 그림이 가장 현실적입니다.`;
+      if (h2 && !TAC_COUNTER.test(h2.t)) atk += ` 공격은 <b>${esc(h2.t)}</b>(내 ${h2.my}회 / 상대 실점 ${h2.your}회)로 상대를 먼저 움직이게 만든 뒤 받아치세요.`;
+    } else {
+      atk = `내 주득점 <b>${esc(h.t)}</b> ${h.my}회(내 득점의 ${tacPct(h.my, tacSum(meWin))}%)는 ` +
+        `상대가 가장 많이 실점한 <b>${esc(h.t)}</b> ${h.your}회(상대 실점의 ${tacPct(h.your, tacSum(youLoss))}%)와 그대로 맞물립니다 — 가장 확실한 득점 루트입니다.`;
+      if (h2) atk += ` 이어서 <b>${esc(h2.t)}</b>(내 ${h2.my}회 / 상대 실점 ${h2.your}회)도 겹칩니다.`;
+      const second = meWin.find(([t]) => !hits.some((x) => x.t === t));
+      if (second && !TAC_COUNTER.test(second[0])) atk += ` 다만 내 ${esc(second[0])}(${second[1]}회)는 상대 실점 상위와 겹치지 않으니 첫 기술은 ${esc(h.t)}${josa(h.t, ['으로', '로'])}.`;
+    }
+  } else {
+    const myTop = meWin[0], theirTop = youLoss[0];
+    atk = `내 최다 득점 <b>${esc(myTop[0])}</b> ${myTop[1]}회는 상대 실점 상위 기술과 겹치지 않습니다. ` +
+      `상대 실점 1위는 <b>${esc(theirTop[0])}</b> ${theirTop[1]}회이니, ${esc(myTop[0])}${josa(myTop[0], ['으로', '로'])} 상대 반응을 끌어낸 뒤 그 빈틈을 노리는 쪽이 현실적입니다.`;
+  }
+  out.push(['🎯 노릴 공격 루트', atk]);
+
+  /* 2) 조심할 경계 기술 — 상대 주득점 × 내 실점 취약 */
+  const myL = {};
+  meLoss.forEach(([t, n]) => { myL[t] = n; });
+  const danger = youWin.slice(0, 3)
+    .map(([t, n]) => ({ t, you: n, my: myL[t] || 0 }))
+    .sort((x, y) => (y.my - x.my) || (y.you - x.you));
+  let def;
+  if (!youWin.length) {
+    def = '상대 주득점 기술 기록이 없습니다. 상대가 먼저 잡는 쪽(좌·우)을 확인하고, 첫 기술이 들어오는 방향만 막아도 절반은 먹고 들어갑니다.';
+  } else {
+    const d0 = danger[0];
+    def = `상대 주득점 <b>${esc(d0.t)}</b> ${d0.you}회(상대 득점의 ${tacPct(d0.you, tacSum(youWin))}%)` +
+      (d0.my ? ` → 내 실점 <b>${esc(d0.t)}</b> ${d0.my}회, 가장 위험한 지점입니다.` : ' → 내 실점 목록에는 없는 기술입니다.');
+    if (!d0.my && meLoss[0]) def += ` 내 실점 1위는 ${esc(meLoss[0][0])}(${meLoss[0][1]}회)이니 그쪽 노출부터 줄이세요.`;
+    const d1 = danger.find((x) => x !== d0 && x.my > 0);
+    if (d1) def += ` ${esc(d1.t)}(${d1.you}회) → 내 실점 ${d1.my}회도 겹칩니다.`;
+  }
+  const srMe = Math.round((shidoRate(me) || 0) * 100), srYou = Math.round((shidoRate(you) || 0) * 100);
+  if (srYou >= 20) def += ` 상대는 패배 중 지도패 비중 ${srYou}% — 답답하게 잡기만 늘어지지 말고 계속 공격을 걸어 지도를 받아내세요.`;
+  if (srMe >= 25) def += ` 반대로 내 패배 중 지도패 비중이 ${srMe}%로 높으니 소극적 운영·잡기 지연은 금물입니다.`;
+  out.push(['🛡️ 조심할 경계 기술', def]);
+
+  /* 3) 경기 운영 · 승부처 — 승리 방식·맞대결·현장 메모 */
+  const mp = methodProfile(me), ymp = methodProfile(you);
+  const bits = [];
+  if (mp.wins) bits.push(`내 승리 ${mp.wins}경기 중 한판 ${Math.round(mp.ippon * 100)}%·절반 ${Math.round(mp.waza * 100)}%·지도승 ${Math.round(mp.shido * 100)}%`);
+  if (ymp.wins) bits.push(`상대 승리 ${ymp.wins}경기 중 한판 ${Math.round(ymp.ippon * 100)}%·지도승 ${Math.round(ymp.shido * 100)}%`);
+  let op = bits.length ? bits.join(' / ') + '. ' : '';
+  if (mp.wins && ymp.wins) {
+    if (mp.ippon > ymp.ippon + 0.08) op += '내 쪽 한판 결정력이 높으니 초반부터 기술로 끝내는 승부가 맞습니다.';
+    else if (ymp.ippon > mp.ippon + 0.08) op += '상대 한판 결정력이 더 높으니 무리한 맞기술보다 지도·체력전으로 후반을 노리세요.';
+    else op += '양쪽 결정력이 비슷해 먼저 지도를 안고 가는 쪽이 불리합니다 — 초반 탐색 뒤 확실한 기술 한 번을 준비하세요.';
+  }
+  const hh = r.h2h;
+  if (hh.meets) {
+    const last = hh.list[0];
+    op += ` 맞대결은 ${hh.aw}승 ${hh.bw}패(${hh.meets}경기)` +
+      (last ? `, 최근 ${esc((last.d || '').slice(2))} ${esc(shortT(last.t, 16))} ${esc(last.r || '')} ${esc(last.m || '')}${String(last.w) === String(meIdx) ? ' 승' : ' 패'}` : '') + '.';
+  } else {
+    op += asOfActive() ? ' 이 대회 전까지의 맞대결 기록은 없습니다.' : ' 맞대결 기록이 없어 첫 맞대결입니다.';
+  }
+  const memo = memoOf(meIdx);
+  if (memo && (memo.grip || memo.note)) {
+    const g = memo.grip === 'right' ? '우잡기' : memo.grip === 'left' ? '좌잡기' : '';
+    op += ` 현장 메모${g ? `(${g})` : ''}${memo.note ? `: “${esc(shortT(memo.note, 40))}”` : ''}` +
+      (memo.note && youWin.length ? ' — 메모한 약점이 상대 주득점과 겹치는지 위 경계 기술에서 다시 확인하세요.' : '.');
+  }
+  out.push(['⚡ 경기 운영 · 승부처', op]);
+  return out;
+}
+
+function renderTactics(aD, bD, A, B, r, aIdx, bIdx) {
+  const card = $('#tacticsCard');
+  if (!card) return;
+  TACTICS = { aD, bD, A, B, r, aIdx, bIdx };
+  const tabs = $('#tacTabs');
+  tabs.innerHTML = '';
+  [['A', A], ['B', B]].forEach(([s, p]) => {
+    const b = el('button', 'tac-tab', `${s} 공략법 <s>${esc(shortT(p.n || '', 10))}</s>`);
+    b.type = 'button';
+    b.dataset.side = s;
+    b.onclick = () => { state.tacSide = s; drawTactics(); };
+    tabs.appendChild(b);
+  });
+  drawTactics();
+}
+
+function drawTactics() {
+  const box = $('#tacBody');
+  if (!box || !TACTICS) return;
+  $$('#tacTabs .tac-tab').forEach((b) => b.classList.toggle('on', b.dataset.side === state.tacSide));
+  const side = state.tacSide;
+  const who = side === 'A' ? TACTICS.A : TACTICS.B;
+  const vs = side === 'A' ? TACTICS.B : TACTICS.A;
+  box.innerHTML = '';
+  const head = el('p', 'tac-head',
+    `<span class="who ${side === 'A' ? 'a' : 'b'}">${esc(who.n || '')}</span>${josa(who.n, ['이', '가'])} ` +
+    `<b>${esc(vs.n || '')}</b>${josa(vs.n, ['을', '를'])} 이기기 위한 실제 데이터 공략법`);
+  box.appendChild(head);
+  tacticsBlocks(side, TACTICS).forEach(([title, html]) => {
+    const sec = el('div', 'tac-sec');
+    sec.innerHTML = `<h4>${title}</h4><p>${html}</p>`;
+    box.appendChild(sec);
+  });
+  box.appendChild(el('p', 'tac-foot',
+    '기술별 득실점은 전산망 iSkillResult 누적' +
+    (asOfActive() ? ' · 전적·입상·맞대결은 이 대회 시작 전 기준' : '') +
+    ' · 숫자는 수집된 경기 기록 기준입니다'));
+}
+
+function renderRecent(side, detail, p) {  const box = side === 'A' ? $('#recentA') : $('#recentB');
   const nm = side === 'A' ? $('#recentAName') : $('#recentBName');
   nm.textContent = p.n || '';
   box.innerHTML = '';
@@ -891,6 +1218,7 @@ function renderBracketTab() {
     tsel.onchange = () => {
       saveCurrentEntry();
       state.gid = tsel.value; state.divisionIdx = 0;
+      state.asOfCtx = null; state.asOf = null;      // 다른 대회 → 기준 컨텍스트 해제
       fillDivisions();
       pushHistory({ bx: 0, by: Math.round(window.scrollY) });
     };
@@ -1106,7 +1434,7 @@ function buildTree(level, opts) {
         s.pred = { decided: true, actual: true, p: null };
       } else if (s.left && s.right) {
         // 1:1 매치업 예측 엔진과 동일한 함수 — 예측 승자·승률이 소수점 반올림까지 일치한다
-        const p = predictPA(s.left, s.right);
+        const p = predictPA(s.left, s.right, opts && opts.asOf);
         winnerIdx = p >= 0.5 ? s.left : s.right;
         s.pred = { decided: false, actual: false, p, pA: p };
       } else if (s.left || s.right) {
@@ -1129,7 +1457,8 @@ function buildTree(level, opts) {
 }
 
 function renderBracket(level) {
-  const slots = buildTree(level);
+  const asOf = asOfFor(state.gid);
+  const slots = buildTree(level, { asOf: asOf });
   const wrap = $('#bracket');
   wrap.innerHTML = '';
   const R = level.rounds;
@@ -1186,14 +1515,17 @@ function renderBracket(level) {
         footHTML;
       if (s.left && s.right) {
         card.title = '누르면 1:1 상세 분석';
-        card.onclick = async () => {
+        card.onclick = () => {
           // 보던 대진표(대회·종별·체급·가로/세로 스크롤)를 이전 항목에 저장해 두고 1:1로 이동
           saveCurrentEntry();
           state.A = s.left; state.B = s.right;
+          // 이 대회 직전까지의 기록으로 보는 '대회 전 기준' 컨텍스트를 함께 넘긴다
+          state.asOfCtx = asOfFor(state.gid);
+          state.asOf = state.asOfCtx;
+          state.tacSide = 'A';
           refreshPickCard('A'); refreshPickCard('B');
-          showTab('matchup');
+          showTab('matchup');          // showTab이 runMatchup까지 호출한다
           pushHistory({ by: 0 });
-          await runMatchup();
         };
       }
       col.appendChild(card);
@@ -1270,10 +1602,14 @@ function updateBracketEdges() {
   });
 }
 
-/** 예상 메달 — 참가자 배치만 두고 경기 결과를 무시한 '대회 전 모델 예측' */
-function modelMedals(level) {
+/** 예상 메달 — 대진표와 같은 트리에서 뽑아 상단 예상 메달과 하단 4강·결승이 어긋나지 않게 한다.
+    · 진행 중·경기 전 체급: 대진표와 똑같이 이미 치른 결과(부전 포함)는 그대로 따르고 남은 경기만 예측
+    · 이미 끝난 체급: 결과를 무시한 '대회 전 순수 예측'을 따로 보여 준다(확정 메달과 적중 대조용)
+    · 대회 전 기준(as-of)이 있으면 둘 다 그 대회 이전 기록만으로 계산한다 */
+function modelMedals(level, asOf) {
   const R = level.rounds;
-  const slots = buildTree(level, { ignoreActual: true });
+  const preOnly = !!(level.completed && !levelUnfinished(level) && !levelUpcoming(level));
+  const slots = buildTree(level, preOnly ? { ignoreActual: true, asOf: asOf } : { asOf: asOf });
   const final = slots[R - 1] && slots[R - 1][0];
   const g = final && final.winner;
   const sv = final && final.winner ? (final.winner === final.left ? final.right : final.left) : null;
@@ -1283,6 +1619,7 @@ function modelMedals(level) {
     gold: g ? { idx: g, name: pName(g) } : null,
     silver: sv ? { idx: sv, name: pName(sv) } : null,
     bronze: br.map((b) => ({ idx: b, name: pName(b) })),
+    preOnly: preOnly,
   };
 }
 
@@ -1374,7 +1711,8 @@ function renderMedals(level) {
   const arow = $('#medalRowActual');
   row.innerHTML = '';
   arow.innerHTML = '';
-  const pred = modelMedals(level);
+  const asOf = asOfFor(state.gid);
+  const pred = modelMedals(level, asOf);
   const act = actualMedals(level);
 
   const chip = (icon, label, person, state) => {
@@ -1415,7 +1753,8 @@ function renderMedals(level) {
     arow.appendChild(chip('🥉', '동', act.bronze[0], b1));
     arow.appendChild(chip('🥉', '동', act.bronze[1], b2));
   }
-  $('#medalBasis').textContent = '모델 예측 · 결과 미반영';
+  $('#medalBasis').textContent = (pred.preOnly ? '모델 예측 · 결과 미반영' : '대진표 예측과 동일')
+    + (asOf ? ` · ${dateLabel(asOf.sdate)} 이전 기준` : '');
   $('#medalActualBasis').textContent = act.decided
     ? `실제 결과 · ${act.decided}/4 확정 · 예상 적중 ${hits}`
     : '실제 경기 결과';
@@ -1810,16 +2149,29 @@ async function openPlayer(idx, opts = {}) {
     <div><h2>${esc(p.n)}</h2><p>${esc([p.t, p.sdiv || p.div, p.slv || p.lv].filter(Boolean).join(' · '))}${p.b ? ` · ${p.b}년생` : ''}</p></div>`;
   box.appendChild(head);
 
-  const stats = el('div', 'card');
+  const stats = el('div', 'card rec-duo');
   const w = p.w, l = p.l;
   const mp = methodProfile(p);
-  stats.innerHTML = `<div class="stat-grid">
-    <div class="stat"><div class="v">${w == null ? '—' : w}</div><div class="k">승</div></div>
-    <div class="stat"><div class="v">${l == null ? '—' : l}</div><div class="k">패</div></div>
-    <div class="stat"><div class="v">${p.rate == null ? '—' : p.rate + '%'}</div><div class="k">승률</div></div>
-    <div class="stat"><div class="v">${Math.round(mp.ippon * 100)}%</div><div class="k">한판승 비중</div></div>
-  </div>
-  <div class="bd-note" style="margin-top:8px">입상 ${(p.g || 0)}금 ${(p.s || 0)}은 ${(p.bz || 0)}동 (전산망 2023~ 기록)</div>`;
+  const season = seasonYear();
+  const sW = p.sw != null ? p.sw : null, sL = p.sl != null ? p.sl : null;
+  const sGames = (sW || 0) + (sL || 0);
+  const sRate = sGames ? Math.round(sW * 100 / sGames) : null;
+  const sMed = medalTally(d && d.med, season);
+  const cMed = medalTally(d && d.med, null);
+  const medalLine = (t) => `${t.gold ? `🥇${t.gold}` : '🥇0'} ${t.silver ? `🥈${t.silver}` : '🥈0'} ${t.bronze ? `🥉${t.bronze}` : '🥉0'}`;
+  stats.innerHTML = `
+    <div class="rec-col season">
+      <div class="rec-head">${season} 시즌 <span>올해 전적</span></div>
+      <div class="rec-big">${sW == null ? '—' : `<b>${sW}</b>승 ${sL}패`}</div>
+      <div class="rec-line">${sRate == null ? '시즌 경기 기록 없음' : `승률 <b>${sRate}%</b> · ${sGames}경기`}</div>
+      <div class="rec-line">${season} 입상 ${medalLine(sMed)}</div>
+    </div>
+    <div class="rec-col career">
+      <div class="rec-head">통산 <span>2023~ 전산망</span></div>
+      <div class="rec-big">${w == null ? '—' : `<b>${w}</b>승 ${l}패`}</div>
+      <div class="rec-line">${p.rate == null ? '기록 없음' : `승률 <b>${p.rate}%</b>`} · 한판승 <b>${Math.round(mp.ippon * 100)}%</b></div>
+      <div class="rec-line">통산 입상 ${medalLine(cMed)}</div>
+    </div>`;
   box.appendChild(stats);
 
   if (d && d.skills && (d.skills.win.length || d.skills.loss.length)) {
@@ -2232,9 +2584,27 @@ async function refreshEverything() {
 }
 
 function bind() {
-  $$('.tabbtn').forEach((b) => { b.onclick = () => setTab(b.dataset.tab); });
+  $$('.tabbtn').forEach((b) => {
+    b.onclick = () => {
+      // 하단 탭에서 1:1 매치업을 직접 열면 '오늘 전체 기준'이 기본값이다
+      if (b.dataset.tab === 'matchup' && state.tab !== 'matchup') { state.asOf = null; state.asOfCtx = null; }
+      setTab(b.dataset.tab);
+    };
+  });
   $('#pickA').onclick = () => openPicker('A');
   $('#pickB').onclick = () => openPicker('B');
+  $('#asofOn').onclick = () => {
+    if (!state.asOfCtx || state.asOf) return;
+    state.asOf = state.asOfCtx;
+    runMatchup();
+    saveCurrentEntry();
+  };
+  $('#asofOff').onclick = () => {
+    if (!state.asOf) return;
+    state.asOf = null;
+    runMatchup();
+    saveCurrentEntry();
+  };
   $('#pickerClose').onclick = closePicker;
   $('#pickerOverlay').onclick = (e) => { if (e.target.id === 'pickerOverlay') closePicker(); };
   $('#pickerInput').addEventListener('input', (e) => renderPickerResults(e.target.value));

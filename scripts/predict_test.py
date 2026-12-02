@@ -37,6 +37,13 @@ def build_ctx():
 DETAIL_CACHE = {}
 
 
+def pName(ctx, idx):
+    f = os.path.join(ROOT, 'data/player', str(idx) + '.json')
+    if not os.path.exists(f):
+        return idx
+    return json.load(open(f, encoding='utf-8')).get('n') or idx
+
+
 def detail(ctx, idx):
     f = os.path.join(ROOT, 'data/player', str(idx) + '.json')
     if not os.path.exists(f):
@@ -67,12 +74,123 @@ CASE_JS = r"""
 """
 
 
-def run(ctx, a, b):
+def run(ctx, a, b, asof_gid=None):
     aD, bD = detail(ctx, a), detail(ctx, b)
     ctx.set('__a', str(a)); ctx.set('__b', str(b))
     ctx.set('__aD', json.dumps(aD, ensure_ascii=False) if aD else 'null')
     ctx.set('__bD', json.dumps(bD, ensure_ascii=False) if bD else 'null')
+    if asof_gid:
+        ctx.set('__gid', str(asof_gid))
+        return json.loads(ctx.eval(ASOF_CASE_JS))
     return json.loads(ctx.eval(CASE_JS))
+
+
+ASOF_CASE_JS = r"""
+(function(a,b,aDj,bDj,gid){
+  var aD = (aDj==='null'? null : JSON.parse(aDj));
+  var bD = (bDj==='null'? null : JSON.parse(bDj));
+  var t = DATA.tIndex[gid];
+  var asOf = {gid:String(gid), name:t.name, sdate:t.sdate};
+  var r0 = predict(a,b,aD,bD);            // 오늘 전체 기준
+  var r1 = predict(a,b,aD,bD,asOf);       // 대회 전 기준
+  function view(r, v){
+    return {
+      pA:r.pA, meets:r.h2h.meets, aw:r.h2h.aw, bw:r.h2h.bw,
+      h2hG:(r.h2h.list||[]).map(function(m){return String(m.g);}),
+      h2hD:(r.h2h.list||[]).map(function(m){return m.d;}),
+      w:v.p.w, l:v.p.l, games:(v.p.w||0)+(v.p.l||0), medals:v.medalsBefore,
+      unknown:!!v.unknown
+    };
+  }
+  return JSON.stringify({
+    gid:String(gid), sdate:t.sdate,
+    now:view(r0, {p:DATA.players[a], medalsBefore:0}),
+    asof:view(r1, r1.view.a),
+    cumGames:(DATA.players[a].w||0)+(DATA.players[a].l||0)
+  });
+})(__a,__b,__aD,__bD,__gid)
+"""
+
+
+BRACKET_FNS = ('todayStr', 'isNoShow', 'levelUpcoming', 'levelUnfinished', 'buildTree', 'modelMedals')
+
+
+def fn_block(name):
+    """app.js에서 함수 하나의 본문을 잘라 온다(대진표 계산 구역은 DOM 없이도 돌아간다)."""
+    src = open(os.path.join(ROOT, 'app.js'), encoding='utf-8').read()
+    i = src.index('function ' + name + '(')
+    j = src.index('\n}\n', i)
+    return src[i:j + 2]
+
+
+def build_bracket_ctx():
+    ctx = build_ctx()
+    ctx.eval('var localStorage={getItem:function(){return null},setItem:function(){}};')
+    for name in BRACKET_FNS:
+        ctx.eval(fn_block(name))
+    return ctx
+
+
+def level_of(gid, div_code, level_name):
+    d = json.load(open(os.path.join(ROOT, f'data/matches/{gid}/{div_code}.json'), encoding='utf-8'))
+    lv = [l for l in d['division']['levels'] if l['levelName'] == level_name][0]
+    return lv
+
+
+def level_pre_only(lv):
+    """이미 끝난 체급인가 — app.js modelMedals 의 preOnly 판정과 같은 규칙"""
+    import datetime as _dt
+    today = (_dt.datetime.now(_dt.timezone(_dt.timedelta(hours=9)))).strftime('%Y-%m-%d')
+    day = str(lv.get('day') or lv.get('drawDay') or '')[:10]
+    upcoming = bool(day) and day > today
+    unfinished = any(not m.get('bye') and not m.get('winner') for m in lv.get('matches') or [])
+    return bool(lv.get('completed')) and not unfinished and not upcoming
+
+
+def bracket_check(ctx, gid, div_code, level_name, expect_pre_only):
+    """예상 메달이 대진표와 같은 트리에서 나오는지 — 진행 중/경기 전이면 실제 결과를 따라야 한다."""
+    lv = level_of(gid, div_code, level_name)
+    idxs = set()
+    for m in lv['matches']:
+        for side in ('left', 'right'):
+            if (m[side] or {}).get('idx'):
+                idxs.add(str(m[side]['idx']))
+    for p in lv.get('players') or []:
+        if p.get('idx'):
+            idxs.add(str(p['idx']))
+    details = {}
+    for i in sorted(idxs):
+        d = detail(ctx, i)
+        if d:
+            details[i] = d
+    ctx.set('__lv', json.dumps(lv, ensure_ascii=False))
+    ctx.set('__det', json.dumps(details, ensure_ascii=False))
+    out = json.loads(ctx.eval("""
+      (function(){
+        var lv = JSON.parse(__lv);
+        VAR_DETAILS_INJECT
+        var t = DATA.tIndex[lv.__gid || '']; 
+        var asOf = t ? {gid:t.id, name:t.name, sdate:t.sdate} : null;
+        var med = modelMedals(lv, asOf);
+        var slots = buildTree(lv, med.preOnly ? {ignoreActual:true, asOf:asOf} : {asOf:asOf});
+        var final = slots[lv.rounds-1] && slots[lv.rounds-1][0];
+        var losers = {};
+        lv.matches.forEach(function(m){
+          if (!m.winner || m.bye) return;
+          var l = m.winner === 'L' ? m.right : m.left;
+          if (l && l.idx) losers[String(l.idx)] = (losers[String(l.idx)]||0)+1;
+        });
+        return JSON.stringify({
+          preOnly: med.preOnly,
+          gold: med.gold && String(med.gold.idx), silver: med.silver && String(med.silver.idx),
+          bronze: med.bronze.map(function(b){return String(b.idx);}),
+          finalWinner: final && final.winner ? String(final.winner) : null,
+          goldLosses: (med.gold && losers[String(med.gold.idx)]) || 0,
+          bronzeLosses: med.bronze.map(function(b){ return losers[String(b.idx)]||0; })
+        });
+      })()
+    """.replace('VAR_DETAILS_INJECT', 'DATA.details = JSON.parse(__det);')))
+    return out
 
 
 def money(r):
@@ -140,5 +258,48 @@ if __name__ == '__main__':
     allok = allok and sym
     print('')
     print(f"■ 대칭성: {r1['pA']*100:.1f}% vs 뒤집은 값 {100-r2['pA']*100:.1f}% → {'OK' if sym else '*** FAIL ***'}")
+    # ---------------------------------------------------------------- 대회 전 기준(as-of)
+    # 대회 당일 맞대결은 빠지고, 그 이전 대회 맞대결만 남아야 한다(사후 정보 제거).
+    A, B, GID = '54446', '53943', '512'     # 정하람 vs 김도희 : 2025 회장기(430)·2026 회장기(512) 두 번 맞붙음
+    r = run(ctx, A, B, asof_gid=GID)
+    ok_h2h = (r['now']['meets'] == 2
+              and r['asof']['meets'] == 1
+              and GID not in r['asof']['h2hG']
+              and '430' in r['asof']['h2hG'])
+    ok_rec = r['asof']['games'] < r['cumGames'] and r['asof']['w'] + r['asof']['l'] == r['asof']['games']
+    ok_prob = abs(r['asof']['pA'] - r['now']['pA']) > 0.005
+    print('')
+    print(f"■ as-of({GID}, {r['sdate']} 시작) {pName(ctx, A)} vs {pName(ctx, B)}")
+    print(f"  맞대결  오늘 {r['now']['meets']}경기({','.join(r['now']['h2hG'])}) → "
+          f"대회 전 {r['asof']['meets']}경기({','.join(r['asof']['h2hG'])})")
+    print(f"  전적    오늘 {r['cumGames']}경기 → 대회 전 {r['asof']['games']}경기 "
+          f"({r['asof']['w']}승{r['asof']['l']}패)")
+    print(f"  승률    오늘 {r['now']['pA']*100:.1f}% → 대회 전 {r['asof']['pA']*100:.1f}%")
+    for label, okk in (('당일 맞대결 제외·직전 맞대결 유지', ok_h2h), ('전적이 대회 이전 기록으로 줄어듦', ok_rec),
+                       ('승률이 다시 계산됨', ok_prob)):
+        print(f"  - {label}: {'OK' if okk else '*** FAIL ***'}")
+        allok = allok and okk
+
+    # 예상 메달 ↔ 대진표 4강·결승이 같은 사람이어야 한다
+    #  · 진행 중·경기 전 체급: 이미 치른 결과를 따라야 하므로 금메달은 이 체급에서 진 적이 없어야 한다
+    #  · 이미 끝난 체급: 결과를 무시한 '대회 전 순수 예측'을 따로 보여 준다(preOnly)
+    bctx = build_bracket_ctx()
+    for gid, dv, lvn in (('529', '21001', '-66kg'), ('529', '21001', '-60kg')):
+        chk = bracket_check(bctx, gid, dv, lvn, expect_pre_only=False)
+        pre = level_pre_only(level_of(gid, dv, lvn))
+        if pre:
+            ok_med = chk['preOnly'] is True
+            why = '경기 종료 체급 → 대회 전 순수 예측'
+        else:
+            ok_med = (chk['preOnly'] is False) and chk['gold'] is not None \
+                and chk['gold'] == chk['finalWinner'] and chk['goldLosses'] == 0
+            why = '진행 중 → 대진표 결승 승자와 동일 · 이 체급 패배 0'
+        print('')
+        print(f"■ 예상 메달 ↔ 대진표({gid} {lvn}): 금 {chk['gold']}(결승 승자 {chk['finalWinner']}, "
+              f"이 체급 패배 {chk['goldLosses']}) 은 {chk['silver']} 동 {chk['bronze']} "
+              f"· 4강 패배수 {chk['bronzeLosses']} · preOnly={chk['preOnly']}")
+        print(f"  기대: {why} → {'OK' if ok_med else '*** FAIL ***'}")
+        allok = allok and ok_med
+
     print(f"\n결과: {'전체 통과' if allok else '실패 있음'}")
     sys.exit(0 if allok else 1)

@@ -579,3 +579,76 @@ select, input { font: inherit; color: inherit; }
 }
 .medal-chip .hit { color: #86efac; background: rgba(52, 211, 153, .14); border: 1px solid rgba(52, 211, 153, .4); }
 .medal-chip .miss { color: #94a3b8; background: rgba(148, 163, 184, .1); border: 1px solid rgba(148, 163, 184, .25); }
+
+/* ==========================================================
+   v13 — 대회 전 기준(as-of) 배지 · 상대 공략법
+   ========================================================== */
+.asof-bar {
+  background: linear-gradient(160deg, #12283f, #0d1728);
+  border: 1px solid #1f4b6b;
+  border-radius: var(--r);
+  padding: 11px 13px 12px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow);
+}
+.asof-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.asof-badge {
+  font-size: 10.5px; font-weight: 800; letter-spacing: .01em;
+  color: #7dd3fc; background: rgba(56, 189, 248, .16);
+  border: 1px solid rgba(56, 189, 248, .45);
+  border-radius: 999px; padding: 2px 8px; flex: none;
+}
+.asof-ctx {
+  font-size: 12px; font-weight: 700; color: #dbeafe; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.asof-date { font-size: 11px; color: var(--dim); flex: none; }
+.asof-seg {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 5px;
+  margin-top: 9px; background: #0b1524; border: 1px solid var(--line);
+  border-radius: 11px; padding: 4px;
+}
+.asof-seg button {
+  border: 0; background: transparent; color: var(--dim);
+  font-size: 12px; font-weight: 700; padding: 7px 6px; border-radius: 8px;
+}
+.asof-seg button.on { background: linear-gradient(180deg, #1d4a6e, #16354f); color: #e0f2fe; box-shadow: inset 0 0 0 1px rgba(56, 189, 248, .35); }
+.asof-hint { margin: 8px 0 0; font-size: 10.5px; line-height: 1.5; color: var(--dim); }
+
+.tac-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 11px; }
+.tac-tab {
+  border: 1px solid var(--line); background: #0e1a2b; color: var(--muted);
+  font-size: 11.5px; font-weight: 700; padding: 8px 6px; border-radius: 10px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tac-tab s { text-decoration: none; color: #8ea1c0; font-weight: 700; }
+.tac-tab.on { color: #e8eefc; border-color: #2b6a94; background: linear-gradient(180deg, #17324c, #11243a); }
+.tac-head { margin: 0 0 10px; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.tac-head .who { font-weight: 800; }
+.tac-head .who.a { color: var(--a); }
+.tac-head .who.b { color: var(--b); }
+.tac-head b { color: #dbeafe; }
+.tac-sec { padding: 9px 0 10px; border-top: 1px dashed var(--line); }
+.tac-sec:first-of-type { border-top: 0; padding-top: 2px; }
+.tac-sec h4 { font-size: 12px; color: #cfe4ff; margin-bottom: 5px; letter-spacing: 0; }
+.tac-sec p { margin: 0; font-size: 12px; line-height: 1.62; color: #c9d6ea; }
+.tac-sec p b { color: var(--gold); font-weight: 800; }
+.tac-foot { margin: 10px 0 0; font-size: 10px; color: var(--dim); line-height: 1.5; }
+
+/* ---------- v13: 선수 상세 시즌/통산 2단 · 1:1 선수 박스 전적 ---------- */
+.pick-meta .pm-1 { display: block; }
+.pick-meta .pm-2 { display: block; font-size: 10.5px; color: #7f93b3; font-variant-numeric: tabular-nums; }
+.rec-duo { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.rec-col {
+  background: #0d1728; border: 1px solid var(--line); border-radius: 12px;
+  padding: 10px 11px 11px; min-width: 0;
+}
+.rec-col.season { border-color: #24506f; background: linear-gradient(180deg, #12253a, #0c1626); }
+.rec-head { font-size: 11.5px; font-weight: 800; color: #dbeafe; display: flex; flex-direction: column; gap: 1px; }
+.rec-head span { font-size: 9.5px; font-weight: 600; color: var(--dim); letter-spacing: 0; }
+.rec-big { margin-top: 7px; font-size: 15px; font-weight: 800; color: #cbd7ea; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rec-big b { font-size: 21px; color: #e8eefc; }
+.rec-col.season .rec-big b { color: #7dd3fc; }
+.rec-line { margin-top: 5px; font-size: 10.5px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+.rec-line b { color: #e8eefc; font-weight: 800; }
+@media (max-width: 359px) { .rec-big { font-size: 13px; } .rec-big b { font-size: 18px; } }

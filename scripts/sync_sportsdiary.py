@@ -1292,6 +1292,104 @@ def attach_rank_scores(index: dict[str, dict], tmeta: dict[str, dict],
             e["el"] = 1 if str(idx) in elite_ids else 0
 
 
+def _iter_levels(d: dict):
+    """수집본(대회 dict)의 모든 종별·체급 — 파일 로더(division)와 수집본(divisions) 둘 다 지원"""
+    for dv in (d.get("divisions") or ([d["division"]] if d.get("division") else [])):
+        for lv in dv.get("levels") or []:
+            yield dv, lv
+
+
+def tournament_sdate(d: dict) -> str:
+    """대회 시작일 — 수집된 경기 날짜의 최솟값(없으면 체급 편성일, 그것도 없으면 마지막 경기일).
+
+    앱의 '대회 전 기준(as-of)' 예측이 이 날짜 이전 기록만 쓰도록 자르는 기준이다.
+    """
+    days = []
+    for _dv, lv in _iter_levels(d):
+        for m in lv.get("matches") or []:
+            if m.get("date"):
+                days.append(str(m["date"])[:10])
+        if lv.get("drawDay"):
+            days.append(str(lv["drawDay"])[:10])
+    if days:
+        return min(days)
+    return str(d.get("lastGameDay") or "")[:10]
+
+
+def _is_placeholder_name(nm: str | None) -> bool:
+    return bool(nm) and ("불참" in nm or "미출전" in nm)
+
+
+def build_tours(collected: dict) -> dict:
+    """선수별 '대회 단위' 전적·입상 — as-of 예측의 핵심 메타.
+
+    반환: {idx: [[gid, 승, 패, 입상코드], ...]}  (입상 3=금 2=은 1=동 0=없음, 대회 시작일 순)
+    경기 로그(수집 대회)만 세므로 전산망 '통산 전적'(2023~)보다 작다 — 앱은 이를
+    '수집 대회 기준'으로 표기한다. 같은 라운드·슬롯에 기록이 중복된 행은 한 번만 센다.
+    """
+    rows: dict[str, dict[str, list[int]]] = {}
+
+    def row(idx: str, gid: str) -> list[int]:
+        return rows.setdefault(str(idx), {}).setdefault(str(gid), [0, 0, 0])
+
+    for gid, d in collected.items():
+        for _dv, lv in _iter_levels(d):
+            seen = set()
+            for m in lv.get("matches") or []:
+                if not m.get("winner") or m.get("bye"):
+                    continue
+                L, R = m.get("left") or {}, m.get("right") or {}
+                if not L.get("idx") or not R.get("idx"):
+                    continue
+                if _is_placeholder_name(L.get("name")) or _is_placeholder_name(R.get("name")):
+                    continue
+                key = (m.get("round"), m.get("matchIndex"), L.get("idx"), R.get("idx"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                w, l = (L["idx"], R["idx"]) if m["winner"] == "L" else (R["idx"], L["idx"])
+                row(w, gid)[0] += 1
+                row(l, gid)[1] += 1
+            medals = lv.get("medals") or {}
+            for side, code in (("gold", 3), ("silver", 2), ("bronze", 1)):
+                got = medals.get(side)
+                for p in (got if isinstance(got, list) else ([got] if got else [])):
+                    if p and p.get("idx"):
+                        r = row(p["idx"], gid)
+                        r[2] = max(r[2], code)
+
+    # 대회 시작일 순으로 정렬해 두면 앱·테스트에서 다루기 쉽다
+    sdates = {gid: tournament_sdate(d) for gid, d in collected.items()}
+    out = {}
+    for idx, per in rows.items():
+        out[idx] = [[g, per[g][0], per[g][1], per[g][2]]
+                    for g in sorted(per, key=lambda g: (sdates.get(g) or "", g))]
+    return out
+
+
+def apply_tours(det_dir: str, tours: dict, only_existing: bool = True) -> int:
+    """선수 상세 파일에 tours(대회 단위 전적)를 반영한다 — 바뀐 파일만 다시 쓴다."""
+    n = 0
+    for name in sorted(os.listdir(det_dir)) if os.path.isdir(det_dir) else []:
+        if not name.endswith(".json"):
+            continue
+        idx = name[:-5]
+        fp = os.path.join(det_dir, name)
+        try:
+            with open(fp, encoding="utf-8") as f:
+                detail = json.load(f)
+        except Exception:  # noqa: BLE001
+            continue
+        want = tours.get(idx, [])
+        if detail.get("tours") == want:
+            continue
+        detail["tours"] = want
+        with open(fp, "w", encoding="utf-8") as f:
+            json.dump(detail, f, ensure_ascii=False, separators=(",", ":"))
+        n += 1
+    return n
+
+
 def medal_counts(medals):
     """입상 이력 → 금/은/동 개수"""
     c = {"g": 0, "s": 0, "b": 0}
@@ -1307,7 +1405,7 @@ def medal_counts(medals):
 
 
 def apply_detail(idx: str, rec: dict, entry: dict, tname: dict, h2h: dict,
-                 wm: dict) -> tuple[dict, bool]:
+                 wm: dict, tours: dict | None = None) -> tuple[dict, bool]:
     """선수 1명의 수집 결과를 색인 항목(entry)에 반영하고 상세 파일 본문을 만든다.
 
     반환 (detail, ok) — ok=False 면 쓸 만한 자료가 하나도 없어 파일을 쓰지 않는다.
@@ -1363,6 +1461,8 @@ def apply_detail(idx: str, rec: dict, entry: dict, tname: dict, h2h: dict,
         "ach": [{"n": a.get("tournament"), "r": a.get("result"), "l": a.get("level"),
                  "y": a.get("year")} for a in acks],
         "h2h": mine,
+        # 대회 단위 전적(대회 전 기준 예측용) — 수집 대회 경기 로그 집계
+        "tours": (tours or {}).get(idx, []),
         "syncedAt": datetime.now(KST).isoformat(timespec="seconds"),
     }
     return detail, has_any
@@ -1386,7 +1486,8 @@ def fetch_detail_bundle(idx: str) -> dict:
 
 
 def fill_details(index: dict, tname: dict, h2h: dict, wm: dict, budget_s: int = 1500,
-                 max_n: int = 0, workers: int = 8, include_existing: bool = False) -> int:
+                 max_n: int = 0, workers: int = 8, include_existing: bool = False,
+                 tours: dict | None = None) -> int:
     """경기 기록이 있는데 상세 파일이 없는 선수를 채운다.
 
     Actions 작업 시간이 넘치지 않도록 시간 예산(budget_s) 안에서만 돌고,
@@ -1419,7 +1520,7 @@ def fill_details(index: dict, tname: dict, h2h: dict, wm: dict, budget_s: int = 
     def work(idx: str):
         rec = fetch_detail_bundle(idx)
         entry = index[idx]
-        detail, ok = apply_detail(idx, rec, entry, tname, h2h, wm)
+        detail, ok = apply_detail(idx, rec, entry, tname, h2h, wm, tours)
         if ok:
             with open(os.path.join(det_dir, f"{idx}.json"), "w", encoding="utf-8") as f:
                 json.dump(detail, f, ensure_ascii=False, separators=(",", ":"))
@@ -1645,6 +1746,8 @@ def main():
     for gid, d in sorted(collected.items(), key=lambda kv: -int(kv[0])):
         tindex.append({
             "id": gid, "name": d["name"], "year": d["year"], "lastGameDay": d.get("lastGameDay"),
+            # 대회 첫 경기일 = '대회 전 기준(as-of)' 예측의 기준일
+            "sdate": tournament_sdate(d),
             "gameCount": d.get("gameCount", 0),
             "divisions": [{"code": dv["code"], "name": dv["name"],
                            "levels": [{"code": l["levelCode"], "name": l["levelName"],
@@ -1658,6 +1761,9 @@ def main():
     tname = {t["id"]: t["name"] for t in tindex}
 
     h2h = build_h2h(collected)
+    # 선수별 대회 단위 전적 — 대회 전 기준(as-of) 예측이 '그 대회 이전' 기록만 쓰게 한다
+    tours = build_tours(collected)
+    print(f"[i] 대회 단위 전적 {len(tours)}명", flush=True)
 
     # 선수별 승리 방식 분포(한판/절반/지도/기타) — 대진표·상성 계산에 쓴다
     wm: dict[str, dict] = {}
@@ -1716,7 +1822,7 @@ def main():
         entry = index.setdefault(idx, {"n": rec.get("name"), "t": "", "b": None,
                                        "div": rec.get("division"), "lv": rec.get("level"),
                                        "tg": rec.get("teamGb"), "det": 0})
-        detail, ok = apply_detail(idx, rec, entry, tname, h2h, wm)
+        detail, ok = apply_detail(idx, rec, entry, tname, h2h, wm, tours)
         if not ok:
             continue
         with open(os.path.join(det_dir, f"{idx}.json"), "w", encoding="utf-8") as f:
@@ -1728,8 +1834,13 @@ def main():
     if args.fill_details:
         n = fill_details(index, tname, h2h, wm, budget_s=args.detail_budget,
                          max_n=args.detail_max, workers=max(2, args.workers),
-                         include_existing=args.rewrite_details)
+                         include_existing=args.rewrite_details, tours=tours)
         detail_count += n
+
+    # 이번에 다시 받지 않은 상세 파일에도 대회 단위 전적을 맞춰 둔다.
+    touch = apply_tours(det_dir, tours)
+    if touch:
+        print(f"[i] tours 보강 {touch}명", flush=True)
 
     for idx, v in wm.items():
         if idx in index and "wm" not in index[idx]:
