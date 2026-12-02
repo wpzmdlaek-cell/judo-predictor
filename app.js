@@ -350,40 +350,53 @@ function predict(aIdx, bIdx, aDetail, bDetail) {
     a: h2hA, b: 1 - h2hA, muted: !meets,
     note: meets ? `${aw}승 ${bw}패 (${meets}경기)` : '맞대결 기록 없음',
   });
-  // 4) 승리 방식(한판 결정력) — 표본 보정, 기록 없으면 비교 제외
+  // 4) 승리 방식(한판 결정력) — 표본 보정. 한쪽만 기록이 있으면 없는 쪽은 0(미검증)으로 반영해
+  //    '기록 없음'이 면제처럼 이득을 보지 않게 한다.
   const am = methodProfile(a), bm = methodProfile(b);
   const amOk = am.ippon != null, bmOk = bm.ippon != null;
   comp.push({
     key: 'finish', label: '한판 결정력(승리 방식)', w: 0.10,
     a: amOk ? am.ippon : 0, b: bmOk ? bm.ippon : 0,
-    muted: !(amOk && bmOk),
+    muted: !(amOk || bmOk),
     note: amOk
       ? `A 한판 ${Math.round(am.ippon * 100)}%·절반 ${Math.round(am.waza * 100)}% (${am.wins}승) / ` +
-        (bmOk ? `B 한판 ${Math.round(bm.ippon * 100)}%·절반 ${Math.round(bm.waza * 100)}% (${bm.wins}승)` : 'B 경기 기록 없음')
-      : (bmOk ? `A 경기 기록 없음 / B 한판 ${Math.round(bm.ippon * 100)}% (${bm.wins}승)` : '양쪽 경기 기록 없음'),
+        (bmOk ? `B 한판 ${Math.round(bm.ippon * 100)}%·절반 ${Math.round(bm.waza * 100)}% (${bm.wins}승)` : 'B 한판 기록 없음 → 0%')
+      : (bmOk ? `A 한판 기록 없음 → 0% / B 한판 ${Math.round(bm.ippon * 100)}% (${bm.wins}승)` : '양쪽 경기 기록 없음'),
   });
-  // 5) 기술 상성 — 양쪽 기술 자료가 있을 때만, 표본이 적으면 가중치를 낮춘다
+  // 5) 기술 상성 — 양쪽 기술 자료가 있을 때만. 표본(경기 수)이 적은 쪽이 있으면
+  //    점수를 0.5(중립)로 수축해, 1~3경기짜리 선수의 작은 기록이 판을 뒤집지 못하게 한다.
   const ovA = techOverlap(aD.skills?.win, bD.skills?.loss);
   const ovB = techOverlap(bD.skills?.win, aD.skills?.loss);
   const sumQ = ovA.q + ovB.q || 1;
-  const techA = ovA.q / sumQ, techB = ovB.q / sumQ;
+  const aGames = (a.w || 0) + (a.l || 0), bGames = (b.w || 0) + (b.l || 0);
+  const techRel = clamp(Math.min(aGames, bGames) / 8, 0, 1);   // 8경기 이상은 100% 신뢰
+  const techA = 0.5 + (ovA.q / sumQ - 0.5) * techRel;
+  const techB = 1 - techA;
   const techN = Math.min(aD.skills?.wt || 0, bD.skills?.lt || 0, bD.skills?.wt || 0, aD.skills?.lt || 0);
   const techOk = aHas && bHas && (ovA.q > 0 || ovB.q > 0);
   comp.push({
     key: 'tech', label: '기술 상성', w: techOk ? 0.27 * clamp(techN / 12, 0.4, 1) : 0.27,
     a: techA, b: techB, muted: !techOk,
     note: techOk
-      ? `A 주특기 → B 약점 적중 ${Math.round(ovA.q * 100)} · B 주특기 → A 약점 적중 ${Math.round(ovB.q * 100)}`
+      ? `A 주특기 → B 약점 적중 ${Math.round(ovA.q * 100)} · B 주특기 → A 약점 적중 ${Math.round(ovB.q * 100)}` +
+        (techRel < 1 ? ` · 표본 보정 ${Math.round(techRel * 100)}%(${aGames}·${bGames}경기)` : '')
       : '기술 데이터 부족(일부 선수 기록 없음)',
   });
 
   // 데이터가 있는 항목만으로 가중치를 재정규화한다.
   let wsum = 0;
   comp.forEach((c) => { c.muted = !!c.muted; if (!c.muted) wsum += c.w; });
+  comp.forEach((c) => { c.wEff = c.muted || !wsum ? 0 : c.w / wsum; });
+  // 기술 상성은 보조 근거다 — 재정규화 뒤에도 전체의 30%를 넘지 않게 하고, 넘친 몫은 통산 전적으로 돌린다.
+  const techC = comp.find((c) => c.key === 'tech');
+  const recC = comp.find((c) => c.key === 'record');
+  if (techC && recC && !techC.muted && !recC.muted && techC.wEff > 0.30) {
+    recC.wEff += techC.wEff - 0.30;
+    techC.wEff = 0.30;
+  }
   let D = 0;
   comp.forEach((c) => {
     c.diff = (c.a || 0) - (c.b || 0);
-    c.wEff = c.muted || !wsum ? 0 : c.w / wsum;
     c.contrib = c.wEff * c.diff;
     D += c.contrib;
   });
@@ -981,6 +994,24 @@ function drawBracket() {
   return bracketDrawPromise;
 }
 
+/** 체급 상태 표시 — 경기일이 아직 오지 않았거나 미진행 경기가 남았으면 '대회 종료'가 아니다 */
+function levelStatusHTML(lvMeta, level) {
+  const meta = lvMeta || level;
+  if (!meta) return '';
+  if (levelUpcoming(level || meta)) return '<b style="color:#38bdf8">경기 전</b>';
+  if ((level && levelUnfinished(level)) || (!meta.completed && meta.matches)) return '진행 중';
+  if (meta.completed) return '<b style="color:#34d399">대회 종료</b>';
+  return meta.draw
+    ? (meta.matches ? '진행 중' : '<b style="color:#38bdf8">대진 편성</b>')
+    : '진행/대기';
+}
+
+/** 로딩이 끝난 체급 데이터로 상태 줄을 다시 맞춘다(미진행 경기가 남아 있으면 '진행 중') */
+function updateLevelStatus(lvMeta, level) {
+  const box = $('#levelStatus');
+  if (box) box.innerHTML = levelStatusHTML(lvMeta, level);
+}
+
 async function drawBracketNow() {
   const req = ++bracketReq;
   const t = DATA.tIndex[state.gid];
@@ -996,8 +1027,7 @@ async function drawBracketNow() {
     ? `<span>참가 <b>${lvMeta.players}</b>명</span>` +
       `<span>경기 <b>${lvMeta.matches}</b>건</span>` +
       (dayTxt ? `<span>경기일 <b>${dayTxt}</b></span>` : '') +
-      `<span>${lvMeta.completed ? '<b style="color:#34d399">대회 종료</b>'
-        : (lvMeta.draw ? (lvMeta.matches ? '진행 중' : '<b style="color:#38bdf8">대진 편성</b>') : '진행/대기')}</span>`
+      `<span id="levelStatus">${levelStatusHTML(lvMeta, liveLevel)}</span>`
     : '') +
     (liveAt ? `<span class="live-badge">● 실시간 ${hhmm(liveAt)} 전산망 확인</span>` : '');
 
@@ -1018,6 +1048,7 @@ async function drawBracketNow() {
   }
   if (req !== bracketReq) return;
   if (!level) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
+  updateLevelStatus(lvMeta, level);
   body.classList.remove('hidden'); empty.classList.add('hidden');
   // 1:1 매치업과 같은 계산식을 쓰려면 상세 기록(전적·맞대결·기술)이 먼저 있어야 한다
   body.classList.add('loading');
@@ -1046,8 +1077,13 @@ function buildTree(level, opts) {
     // (실제 결승 대진을 그대로 쓰면 '예상 은메달'과 '예상 동메달'이 같은 선수가 되는 모순이 생긴다)
     slots[r - 1][i].actual = ignoreActual ? null : m;
     if (!ignoreActual || r === 1) {
-      slots[r - 1][i].left = m.left.idx || null;
-      slots[r - 1][i].right = m.right.idx || null;
+      // 예측 트리에서는 '불참자/미정' 자리표시자를 빈 자리로 본다(예상 메달에 섞이지 않게).
+      const slotIdx = (side) => {
+        const sd = m[side] || {};
+        return ignoreActual && isNoShow(sd.name) ? null : (sd.idx || null);
+      };
+      slots[r - 1][i].left = slotIdx('left');
+      slots[r - 1][i].right = slotIdx('right');
       slots[r - 1][i].leftName = m.left.name;
       slots[r - 1][i].rightName = m.right.name;
     }
@@ -1250,21 +1286,57 @@ function isNoShow(name) {
   return /^불참|^미출전|^미정$/.test(String(name || '').trim());
 }
 
+/** 자리표시자(불참자·미출전·미정)가 한쪽이라도 낀 경기는 실제 경기가 아니다 */
+function matchHasPlaceholder(m) {
+  return !!(m && ((m.left && isNoShow(m.left.name)) || (m.right && isNoShow(m.right.name))));
+}
+
+/** 실제로 치른 경기인가 — 부전(자동 진출)·자리표시자 경기는 제외 */
+function isRealMatch(m) {
+  return !!(m && m.winner && !m.bye && !matchHasPlaceholder(m) && !/부전/.test(String(m.method || '')));
+}
+
+/** 오늘(한국) 날짜 YYYY-MM-DD */
+function todayStr() {
+  const d = new Date(Date.now() + 9 * 3600 * 1000);
+  return d.toISOString().slice(0, 10);
+}
+
+/** 체급 경기일이 아직 오지 않았는가 — 대진만 편성된 상태 */
+function levelUpcoming(level) {
+  const day = String(level.day || level.drawDay || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  return day > todayStr();
+}
+
+/** 아직 치르지 않은 본경기가 남아 있는가(부전·자동 진출 제외) */
+function levelUnfinished(level) {
+  return !!(level && (level.matches || []).some((m) => !m.bye && !m.winner));
+}
+
 /** 확정 메달 — 실제 완료된 경기 결과만. 금·은=결승 승·패, 동=4강(준결승) 패자 2명 */
 function actualMedals(level) {
   const R = level.rounds;
   const out = { gold: null, silver: null, bronze: [], decided: 0 };
-  const finals = (level.matches || []).filter((m) => m.round === R && !m.bye);
-  const final = finals.find((m) => m.winner) || null;
+  const matches = level.matches || [];
+  const final = matches.find((m) => m.round === R && !m.bye && m.winner) || null;
+  const upcoming = levelUpcoming(level);
+  const unfinished = levelUnfinished(level);
+  const realFinal = isRealMatch(final);
   if (final) {
     const w = final.winner === 'L' ? final.left : final.right;
     const l = final.winner === 'L' ? final.right : final.left;
-    if (w && (w.idx || w.name) && !isNoShow(w.name)) { out.gold = { idx: w.idx, name: w.name }; out.decided += 1; }
-    if (l && (l.idx || l.name) && !isNoShow(l.name)) { out.silver = { idx: l.idx, name: l.name }; out.decided += 1; }
+    const wOk = !!(w && (w.idx || w.name) && !isNoShow(w.name));
+    // 실제 두 선수가 치른 결승이거나, 경기일이 지났고 미진행 경기가 없으며 실제 경기가 있는 체급에서만 확정
+    const goldOk = wOk && (realFinal || (!upcoming && !unfinished && matches.some(isRealMatch)));
+    if (goldOk) { out.gold = { idx: w.idx, name: w.name }; out.decided += 1; }
+    if (goldOk && realFinal && l && (l.idx || l.name) && !isNoShow(l.name)) {
+      out.silver = { idx: l.idx, name: l.name }; out.decided += 1;
+    }
   }
   if (R >= 2) {
-    (level.matches || [])
-      .filter((m) => m.round === R - 1 && !m.bye && m.winner)
+    matches
+      .filter((m) => m.round === R - 1 && !m.bye && m.winner && (isRealMatch(m) || (!upcoming && !unfinished)))
       .sort((a, b) => a.matchIndex - b.matchIndex)
       .slice(0, 2)
       .forEach((m) => {
@@ -1387,17 +1459,29 @@ function levelOrder(lv) {
   return (m[1] === '+' ? 1000 : 0) + parseInt(m[2], 10);
 }
 
-/** 선택한 종별에 실제로 선수가 있는 체급 목록 */
-function levelsOfDivision(code) {
+/** 선택한 종별에 실제로 선수가 있는 체급 목록 (eliteOnly: 생활체육 전적만 있는 선수 제외) */
+function levelsOfDivision(code, eliteOnly) {
   const cnt = {};
   Object.keys(DATA.players).forEach((i) => {
     const p = DATA.players[i];
     if (!p || !p.n || !p.lv || p.tg !== code) return;
+    if (eliteOnly && !isElitePlayer(p)) return;
     cnt[p.lv] = (cnt[p.lv] || 0) + 1;
   });
   return Object.keys(cnt)
     .sort((a, b) => levelOrder(a) - levelOrder(b) || a.localeCompare(b))
     .map((lv) => [lv, cnt[lv]]);
+}
+
+/** 생활체육부 종별인가 — 이 종별만 자체 랭킹을 그대로 보여 준다 */
+function isRecreationalDivision(code) {
+  return /생활체육/.test(divisionName(code) || '');
+}
+
+/** 엘리트 선수인가 — 생활체육 대회 기록만 있는 선수(el=0)는 랭킹 후보에서 빠진다.
+    (el 필드가 없는 예전 players.json은 전원 포함으로 처리) */
+function isElitePlayer(p) {
+  return !!p && p.el !== 0;
 }
 
 /** 체급 선택 칩 — 종별을 고를 때만 보인다(전체 종별은 통합 랭킹) */
@@ -1408,7 +1492,8 @@ function renderDbLevels() {
   bar.innerHTML = '';
   if (!isDiv) { bar.classList.add('hidden'); state.dbLevel = 'all'; return; }
   bar.classList.remove('hidden');
-  const lvls = levelsOfDivision(state.dbFilter);
+  const eliteOnly = !isRecreationalDivision(state.dbFilter);
+  const lvls = levelsOfDivision(state.dbFilter, eliteOnly);
   const total = lvls.reduce((s, [, n]) => s + n, 0);
   if (!lvls.some(([lv]) => lv === state.dbLevel)) state.dbLevel = 'all';
   const opts = [['all', `전체 체급 ${total}`], ...lvls.map(([lv, n]) => [lv, `${lv} ${n}`])];
@@ -1458,20 +1543,24 @@ function renderDbList() {
       .map((k) => k.slice(10))
       .filter((i) => DATA.players[i]);
   } else if (q) {
-    // 검색은 Top 20 제한 없이 전체 DB에서 찾는다(종별·체급 필터는 무시)
+    // 검색은 Top 20 제한 없이 전체 DB에서 찾는다(종별·체급 필터는 무시).
+    // 생활체육 선수도 검색은 되지만, 엘리트 선수를 먼저 보여 준다.
     ids = Object.keys(DATA.players).filter((i) => {
       const p = DATA.players[i];
       if (!p || !p.n) return false;
       return (p.n + ' ' + (p.t || '') + ' ' + (p.lv || '')).toLowerCase().includes(q);
     });
-    ids.sort(byRank);
+    ids.sort((a, b) => (Number(isElitePlayer(DATA.players[b])) - Number(isElitePlayer(DATA.players[a]))) || byRank(a, b));
     ids = ids.slice(0, 300);
   } else {
+    const eliteOnly = state.dbFilter === 'all' || !isRecreationalDivision(state.dbFilter);
     ids = Object.keys(DATA.players).filter((i) => {
       const p = DATA.players[i];
       if (!p || !p.n) return false;
       if (isDiv && p.tg !== state.dbFilter) return false;
       if (isDiv && lvSel !== 'all' && p.lv !== lvSel) return false;
+      // 생활체육 대회 기록만 있는 선수는 엘리트 랭킹에서 제외(생활체육부 종별은 그대로)
+      if (eliteOnly && !isElitePlayer(p)) return false;
       return true;
     });
     ids.sort(byRank);
@@ -1482,10 +1571,12 @@ function renderDbList() {
   if (state.dbFilter !== 'memo') {
     const head = el('div', 'db-rank-head');
     if (q) {
-      head.innerHTML = `검색 결과 <b>${ids.length}</b>명 <span class="hint">전체 DB · 랭킹점수 순</span>`;
+      head.innerHTML = `검색 결과 <b>${ids.length}</b>명 <span class="hint">전체 DB · 엘리트 우선 · 랭킹점수 순</span>`;
     } else {
       const label = isDiv ? `${divisionName(state.dbFilter) || ''} ${lvSel !== 'all' ? '· ' + lvSel : '· 전체 체급'}` : '전체 종별';
-      head.innerHTML = `랭킹 <b>Top ${ids.length}</b> <span class="hint">${esc(label)} · 전국 엘리트 입상 + 보정 승률 + 경기량</span>`;
+      const eliteOnly = state.dbFilter === 'all' || !isRecreationalDivision(state.dbFilter);
+      head.innerHTML = `랭킹 <b>Top ${ids.length}</b> <span class="hint">${esc(label)} · ` +
+        `${eliteOnly ? '전국 엘리트 출전 선수 · ' : ''}입상 + 보정 승률 + 경기량</span>`;
     }
     list.appendChild(head);
   }
@@ -1765,20 +1856,22 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
     matches.sort((a, b) => (a.round - b.round) || (a.matchIndex - b.matchIndex) || (a.gameNum - b.gameNum));
   }
 
-  // 메달: 결승 승자 금, 패자 은, 준결승 패자 동2
+  // 메달: 결승 승자 금, 패자 은, 준결승 패자 동2 — 자리표시자(불참자)가 낀 결승은 확정하지 않는다
   const medals = {};
   const final = matches.find((m) => m.round === rounds) || null;
-  if (final && final.winner && !final.bye) {
+  const unfinished = matches.some((m) => !m.bye && !m.winner);
+  const finalReal = isRealMatch(final);
+  if (final && final.winner && !final.bye && !unfinished && !matchHasPlaceholder(final)) {
     const win = final.winner === 'L' ? final.left : final.right;
     const lose = final.winner === 'L' ? final.right : final.left;
     medals.gold = { idx: win.idx, name: win.name, num: win.num };
-    medals.silver = { idx: lose.idx, name: lose.name, num: lose.num };
+    if (finalReal && lose && !isNoShow(lose.name)) medals.silver = { idx: lose.idx, name: lose.name, num: lose.num };
   }
   const bronze = [];
   matches.forEach((m) => {
     if (m.round === rounds - 1 && m.round >= 1 && m.winner) {
       const lose = m.winner === 'L' ? m.right : m.left;
-      bronze.push({ idx: lose.idx, name: lose.name, num: lose.num });
+      if (lose && !isNoShow(lose.name)) bronze.push({ idx: lose.idx, name: lose.name, num: lose.num });
     }
   });
   if (bronze.length) medals.bronze = bronze;
@@ -1791,7 +1884,7 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
     players: Object.values(players).sort((a, b) => a.num - b.num),
     matches: matches,
     medals: medals,
-    completed: !!(final && final.winner && !final.bye),
+    completed: !!(final && final.winner && !final.bye && finalReal && !unfinished),
     draw: draw.length > 0,
     drawDay: (draw[0] && draw[0].day) || '',
     live: true,
@@ -1992,7 +2085,26 @@ async function init() {
   // 초기 화면 상태를 히스토리 첫 항목으로 기록 — 이후 전환은 pushState로 쌓인다
   history.replaceState(currentSnapshot(), '');
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    // 새 버전 배포 시(특히 네이버 인앱 브라우저의 옛 캐시) 자동으로 새 파일로 바꾼다.
+    //  - updateViaCache:'none' → sw.js 자체도 HTTP 캐시를 쓰지 않고 항상 확인
+    //  - controllerchange → 새 워커가 제어를 넘겨받으면 한 번만 새로고침
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return;           // 첫 설치(제어권 인수)는 새로고침 불필요
+      let last = 0;
+      try { last = Number(sessionStorage.getItem('judo.sw.reloadAt') || 0); } catch (e) { /* 무시 */ }
+      if (Date.now() - last < 10000) return; // 새로고침 루프 방지
+      try { sessionStorage.setItem('judo.sw.reloadAt', String(Date.now())); } catch (e) { /* 무시 */ }
+      location.reload();
+    });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+      reg.update().catch(() => {});
+      // 앱을 다시 열 때마다(그리고 30분마다) 새 버전이 있는지 확인한다.
+      setInterval(() => reg.update().catch(() => {}), 30 * 60 * 1000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') reg.update().catch(() => {});
+      });
+    }).catch(() => {});
   }
 }
 

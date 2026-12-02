@@ -65,6 +65,11 @@ select, input { font: inherit; color: inherit; }
 }
 .brand-txt { min-width: 0; }
 .brand-txt h1 { font-size: 17px; letter-spacing: -.03em; }
+.brand-txt h1 .ver {
+  font-size: 9px; font-weight: 700; letter-spacing: 0; vertical-align: middle;
+  padding: 1px 5px; border-radius: 6px; margin-left: 2px;
+  color: #7dd3fc; background: rgba(56, 189, 248, .16); border: 1px solid rgba(56, 189, 248, .3);
+}
 .brand-txt p {
   margin: 1px 0 0; font-size: 11px; color: var(--dim);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

@@ -15,7 +15,8 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=11">
+<meta name="app-version" content="12">
+<link rel="stylesheet" href="app.css?v=12">
 </head>
 <body>
 <div id="app">
@@ -23,7 +24,7 @@
     <div class="brand">
       <span class="logo" aria-hidden="true">🥋</span>
       <div class="brand-txt">
-        <h1>유도 승자예측</h1>
+        <h1>유도 승자예측 <span id="appVer" class="ver">v12</span></h1>
         <p id="syncline">전산망 동기화 중…</p>
       </div>
     </div>
@@ -182,6 +183,6 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script src="app.js?v=11"></script>
+<script src="app.js?v=12"></script>
 </body>
 </html>
