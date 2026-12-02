@@ -39,6 +39,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from html import unescape
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -967,20 +968,206 @@ ELITE_LEVELS = {
 }
 
 
+# 종별 코드 → 학교급. 초등부 랭킹에 중학생이, 중학부 랭킹에 초등학생이 섞이지 않게
+# 소속 학교급과 어긋나는 기록은 그 종별 랭킹에서 빼는 안전장치에 쓴다.
+DIV_SCHOOL = {
+    "11001": "elem", "11002": "elem", "11015": "elem", "11016": "elem",
+    "21001": "mid", "21002": "mid", "21011": "mid", "21012": "mid",
+    "21013": "mid", "21014": "mid",
+    "31001": "high", "31002": "high", "31011": "high", "31012": "high", "31013": "high",
+}
+
+
+def school_kind(team: str | None) -> str:
+    """소속명에서 학교급을 읽는다 — '초등학교'|'중학교'|'고등학교'. 클럽·체육관·시청 등은 ''."""
+    t = re.sub(r"\s+", "", team or "")
+    if "초등학교" in t:
+        return "elem"
+    if "중고등학교" in t or "중·고등학교" in t or "중고교" in t:
+        return ""            # 중·고 통합교는 학년을 알 수 없어 제한하지 않는다
+    if "중학교" in t:
+        return "mid"
+    if "고등학교" in t:
+        return "high"
+    return ""
+
+
+def school_ok(code: str, team: str | None) -> bool:
+    """종별 학교급과 소속 학교급이 어긋나면 False.
+
+    스포츠다이어리 프로필의 종별(tg)이 실제 출전 종별과 다르게 잡히거나(예: 삼양초등학교
+    박도윤이 남자중학부로 표기) 초등학생이 중학부 대회에 이름을 올린 경우에도, 초·중·고
+    랭킹이 서로 섞이지 않게 막는다. 소속이 클럽·체육관 등이면 판단하지 않고 통과시킨다.
+    """
+    want = DIV_SCHOOL.get(str(code))
+    if not want:
+        return True
+    got = school_kind(team)
+    return (not got) or got == want
+
+
+def division_names(tindex: list[dict]) -> dict[str, str]:
+    """종별 코드 → 종별 이름 (예: 21001 → 남자중학부). 시즌 기록으로 종별을 바로잡을 때 쓴다."""
+    out: dict[str, str] = {}
+    for t in tindex:
+        for dv in t.get("divisions") or []:
+            code, name = dv.get("code"), dv.get("name")
+            if code and name:
+                out.setdefault(str(code), name)
+    return out
+
+
+# ------------------------------------------------------------ 공식 입상 랭킹 수집
+# 스포츠다이어리 전산망의 공식 입상 랭킹(대회별 메달 금·은·동 합산 순위)을 그대로 받아 온다.
+# 로그인 없이 동작하며, 초등부/중학부 종별이 API에서 이미 분리되어 있어 랭킹이 섞이지 않는다.
+RANK_DIVISIONS = [
+    ("11001", "남자초등부"), ("11002", "여자초등부"),
+    ("21001", "남자중학부"), ("21002", "여자중학부"),
+    ("31001", "남자고등부"), ("31002", "여자고등부"),
+    ("41001", "남자대학부"), ("41002", "여자대학부"),
+    ("51001", "남자일반부"), ("51002", "여자일반부"),
+]
+RANK_TTL = 1800          # 30분 주기 실행에서 중복 호출만 줄이는 정도
+
+
+def fetch_medal_rank_levels(div_code: str) -> dict[str, str]:
+    """종별의 체급 선택 목록 — {체급명: Level 코드} (예: '-48kg' → '21001002')."""
+    txt = post_form("/M_Player/Ajax/Record-Search-LevelGubun.asp", {"Level": div_code},
+                    "/M_Player/Analysis/record-srch-winner.asp", ttl=86400)
+    out: dict[str, str] = {}
+    for val, nm in re.findall(r"<option value='(\d+)'>([^<]+)</option>", txt):
+        out.setdefault(unescape(nm).strip(), val)
+    return out
+
+
+def parse_medal_rank(html: str) -> list[dict]:
+    """record-medal-rank.asp 응답(HTML 표) → [{r,i,n,t,g,s,b}].
+
+    공동 순위(예: 4, 4, 6)를 그대로 살리고, 선수IDX는 onclick의 아스키 16진 문자열을
+    풀어 쓴다('3238383837' → '28887').
+    """
+    rows: list[dict] = []
+    for tr in re.findall(r"<tr>(.*?)</tr>", html, re.S):
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+        if len(cells) < 5:
+            continue
+        rank = re.sub(r"<[^>]+>", "", cells[0]).strip()
+        if not rank.isdigit():
+            continue
+        nm = re.search(r"<p>(.*?)</p>", cells[1], re.S)
+        tm = re.search(r"<span>(.*?)</span>", cells[1], re.S)
+        hx = re.search(r"'([0-9A-Fa-f]{6,})'", cells[1])
+        idx = ""
+        if hx:
+            try:
+                idx = bytes.fromhex(hx.group(1)).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                idx = ""
+
+        def num(x: str) -> int:
+            v = re.sub(r"[^\d]", "", re.sub(r"<[^>]+>", "", x))
+            return int(v) if v else 0
+
+        rows.append({"r": int(rank), "i": idx,
+                     "n": unescape(nm.group(1)).strip() if nm else "",
+                     "t": unescape(tm.group(1)).strip() if tm else "",
+                     "g": num(cells[2]), "s": num(cells[3]), "b": num(cells[4])})
+    return rows
+
+
+def _rank_of(name: str, level_code: str, level_name: str,
+             sdate: str, edate: str) -> list[dict]:
+    txt = post_form("/M_Player/Ajax/record-medal-rank.asp",
+                    {"SDate": sdate, "EDate": edate, "GroupGameGb": "", "TeamGb": "",
+                     "Level": level_code, "isub_iteamgbNm": name, "isub_ilevelnameNm": level_name},
+                    "/M_Player/Analysis/record-srch-winner.asp", ttl=RANK_TTL)
+    return parse_medal_rank(txt)
+
+
+def sync_rankings(year: int, workers: int = 8) -> dict:
+    """공식 입상 랭킹(2026 시즌) 수집 → data/rankings.json.
+
+    종별(10개) × 공인 정규 체급을 병렬로 받는다. 일부 종별이 실패해도 기존 파일의
+    해당 종별은 남기고, 내용이 바뀐 경우에만 파일을 다시 쓴다(불필요한 커밋 방지).
+    """
+    sdate, edate = f"{year}-01-01", f"{year}-12-31"
+    path = os.path.join(DATA, "rankings.json")
+    old: dict = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = json.load(f)
+        except Exception:  # noqa: BLE001
+            old = {}
+    old_divs = (old.get("divisions") or {}) if old.get("season") == year else {}
+    merged: dict = dict(old_divs)
+
+    def one(item):
+        div, name = item
+        try:
+            codes = fetch_medal_rank_levels(div)
+        except Exception as e:  # noqa: BLE001
+            return div, name, None, str(e)
+        prev = ((old_divs.get(div) or {}).get("levels") or {})
+        levels: dict = {}
+        err = ""
+        for lvn in ELITE_LEVELS.get(div, []):
+            code = codes.get(lvn)
+            if not code:
+                continue
+            try:
+                levels[lvn] = {"code": code,
+                               "rows": _rank_of(name, code, lvn, sdate, edate)}
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+                if lvn in prev:          # 이번에 실패한 체급은 지난번 자료를 남긴다
+                    levels[lvn] = prev[lvn]
+        return div, name, levels, err
+
+    ok = 0
+    total = 0
+    with ThreadPoolExecutor(max_workers=max(2, workers)) as ex:
+        for div, name, levels, err in ex.map(one, RANK_DIVISIONS):
+            if levels:
+                merged[div] = {"name": name, "levels": levels}
+                ok += 1
+                total += sum(len(v.get("rows") or []) for v in levels.values())
+                print(f"    · 공식 랭킹 {name} {len(levels)}체급 "
+                      f"{sum(len(v.get('rows') or []) for v in levels.values())}줄", flush=True)
+            else:
+                print(f"    ! 공식 랭킹 {name} 실패 — 기존 자료 유지 ({err})", flush=True)
+
+    out = {"updatedAt": datetime.now(KST).isoformat(timespec="seconds"),
+           "season": year, "sdate": sdate, "edate": edate,
+           "source": "스포츠다이어리 유도 전산망 공식 입상 랭킹 (record-medal-rank.asp)",
+           "divisions": merged}
+    changed = (json.dumps(merged, sort_keys=True, ensure_ascii=False)
+               != json.dumps(old_divs, sort_keys=True, ensure_ascii=False)
+               or old.get("season") != year)
+    if changed:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"[i] 공식 랭킹 {ok}/{len(RANK_DIVISIONS)} 종별 · {total}줄 "
+          f"({'갱신' if changed else '변동 없음 — 파일 유지'})", flush=True)
+    return out
+
+
 def season_rank_stats(tindex: list[dict], season: int) -> dict[str, dict]:
-    """당해 시즌(season) 전국 엘리트 대회만의 '체급별' 전적·경기 수·입상 점수.
+    """당해 시즌(season) 전국 엘리트 대회만의 '종별+체급별' 전적·경기 수·입상 점수.
 
     랭킹은 '그해 전국 엘리트 성적'으로만 매긴다. 2025년 이전 대회와
     생활체육·시·도 대회(대회명·종별명에 생활체육 포함)는 빠진다.
-    한 선수가 시즌 중 여러 체급에 나갔다면 체급마다 따로 집계해
-    각 체급 랭킹에 독립적으로 오를 수 있게 한다.
-    반환: {playerIdx: {levelName: {w,l,g,pts,seen}}}
+    한 선수가 시즌 중 여러 체급·여러 종별에 나갔다면 (종별, 체급)마다 따로 집계해
+    각 종별·체급 랭킹에 그 기록만으로 독립적으로 오르게 한다.
+    종별을 합치면 초등부 -48kg 10승 0패가 중학부 -48kg 랭킹 1위로 올라오므로,
+    키를 반드시 '종별코드|체급'으로 분리한다.
+    반환: {playerIdx: {"11001|-48kg": {w,l,g,pts,seen}}}
     """
     stats: dict[str, dict] = {}
 
-    def get(i, lv) -> dict:
+    def get(i, code, lv) -> dict:
         return stats.setdefault(str(i), {}).setdefault(
-            str(lv), {"w": 0, "l": 0, "g": 0, "pts": 0.0, "seen": 0})
+            f"{code}|{lv}", {"w": 0, "l": 0, "g": 0, "pts": 0.0, "seen": 0})
 
     for t in tindex:
         try:
@@ -1011,24 +1198,24 @@ def season_rank_stats(tindex: list[dict], season: int) -> dict[str, dict]:
                 lvname = lv.get("levelName")
                 for p in lv.get("players") or []:
                     if p.get("idx") and not _placeholder_side(p):
-                        get(p["idx"], lvname)["seen"] = 1
+                        get(p["idx"], code, lvname)["seen"] = 1
                 for m in lv.get("matches") or []:
                     if not _real_match(m):
                         continue          # 부전·자리표시자 경기는 전적에 넣지 않는다
                     win = m.get("left") if m["winner"] == "L" else m.get("right")
                     lose = m.get("right") if m["winner"] == "L" else m.get("left")
                     if (win or {}).get("idx"):
-                        st = get(win["idx"], lvname); st["w"] += 1; st["g"] += 1; st["seen"] = 1
+                        st = get(win["idx"], code, lvname); st["w"] += 1; st["g"] += 1; st["seen"] = 1
                     if (lose or {}).get("idx"):
-                        st = get(lose["idx"], lvname); st["l"] += 1; st["g"] += 1; st["seen"] = 1
+                        st = get(lose["idx"], code, lvname); st["l"] += 1; st["g"] += 1; st["seen"] = 1
                 medals = lv.get("medals") or {}
                 for key, w in (("gold", 3), ("silver", 2)):
                     mm = medals.get(key)
                     if mm and mm.get("idx") and not _placeholder_side(mm):
-                        get(mm["idx"], lvname)["pts"] += w
+                        get(mm["idx"], code, lvname)["pts"] += w
                 for mm in medals.get("bronze") or []:
                     if mm.get("idx") and not _placeholder_side(mm):
-                        get(mm["idx"], lvname)["pts"] += 1
+                        get(mm["idx"], code, lvname)["pts"] += 1
     return stats
 
 
@@ -1045,7 +1232,9 @@ def season_score(s: dict) -> float:
 
 def attach_rank_scores(index: dict[str, dict], tmeta: dict[str, dict],
                        tname: dict[str, dict], elite_ids: set[str] | None = None,
-                       season_stats: dict[str, dict] | None = None) -> None:
+                       season_stats: dict[str, dict] | None = None,
+                       divnames: dict[str, str] | None = None) -> None:
+    divnames = divnames or {}
     det_dir = os.path.join(DATA, "player")
     for idx, e in index.items():
         detail = None
@@ -1056,14 +1245,19 @@ def attach_rank_scores(index: dict[str, dict], tmeta: dict[str, dict],
                     detail = json.load(f)
             except Exception:  # noqa: BLE001
                 detail = None
-        # rk = 당해 시즌(2026) 전국 엘리트 성적 기준 랭킹 점수 (체급별 + 전체 합산)
+        # rk = 당해 시즌(2026) 전국 엘리트 성적 기준 랭킹 점수 (종별+체급별 + 전체 합산)
         per = (season_stats or {}).get(str(idx)) or {}
         e["rka"] = rank_score(e, elite_form(detail, tmeta, tname))   # 통산(참고용)
+        team = e.get("t") or (detail or {}).get("t") or ""
         lvst = {}
-        for lvname, st in per.items():
-            if st["g"] or st["pts"] or st["seen"]:
-                lvst[lvname] = {"rk": season_score(st), "w": int(st["w"]), "l": int(st["l"]),
-                                "g": int(st["g"])}
+        for key, st in per.items():
+            if not (st["g"] or st["pts"] or st["seen"]):
+                continue
+            code = key.split("|", 1)[0]
+            if not school_ok(code, team):
+                continue      # 소속 학교급과 종별이 어긋나는 기록(원천 오태깅·월반)은 이 종별 랭킹에서 뺀다
+            lvst[key] = {"rk": season_score(st), "w": int(st["w"]), "l": int(st["l"]),
+                        "g": int(st["g"])}
         e["lvst"] = lvst
         agg = {"w": sum(v["w"] for v in lvst.values()),
                "l": sum(v["l"] for v in lvst.values()),
@@ -1072,6 +1266,25 @@ def attach_rank_scores(index: dict[str, dict], tmeta: dict[str, dict],
         e["rk"] = season_score(agg) if lvst else 0.0
         e["sw"] = agg["w"]
         e["sl"] = agg["l"]
+        # 시즌에 실제로 뛴 종별이 프로필 종별(tg)과 다르면 시즌 표시용 필드(sd·sdiv)를 따로 남긴다.
+        # (예: 삼양초등학교 박도윤의 프로필 종별은 '남자중학부'로 잡혔지만
+        #  실제 2026 시즌 기록은 남자초등부 -48kg·54kg → 초등부 랭킹에만 오른다)
+        # tg·div·lv는 원본 프로필 값 그대로 두고, 화면 라밸과 랭킹 소속만 시즌 기록을 따른다.
+        if lvst:
+            bydiv: dict[str, dict] = {}
+            for key, v in lvst.items():
+                c, _, lv = key.partition("|")
+                d = bydiv.setdefault(c, {"g": 0, "lv": {}})
+                d["g"] += v["g"] or 0
+                d["lv"][lv] = d["lv"].get(lv, 0) + (v["g"] or 0)
+            src_tg = str(e.get("tg") or (detail or {}).get("tg") or "")
+            dom = max(bydiv.items(),
+                      key=lambda kv: (kv[1]["g"], 1 if kv[0] == src_tg else 0))[0]
+            if dom != src_tg:
+                e["sd"] = dom
+                if divnames.get(dom):
+                    e["sdiv"] = divnames[dom]
+                e["slv"] = max(bydiv[dom]["lv"].items(), key=lambda kv: (kv[1], kv[0]))[0]
         # 당해 시즌 전국 엘리트 출전 기록이 없으면 랭킹 Top 20 후보에서 빠진다
         if season_stats is not None:
             e["el"] = 1 if lvst else 0
@@ -1305,6 +1518,21 @@ def main():
                     help="대회·선수 재수집 없이 players.json의 랭킹 점수·엘리트 여부만 다시 계산")
     args = ap.parse_args()
 
+    # 스포츠다이어리 공식 입상 랭킹(종별·체급별 2026 시즌) — 모든 모드에서 가볍게 갱신한다.
+    # 실패해도 수집·배포는 그대로 진행하고 기존 data/rankings.json을 쓴다.
+    try:
+        rank_year = datetime.now(KST).year
+        mpath = os.path.join(DATA, "meta.json")
+        if os.path.exists(mpath):
+            try:
+                with open(mpath, encoding="utf-8") as f:
+                    rank_year = int(json.load(f).get("season") or rank_year)
+            except Exception:  # noqa: BLE001
+                pass
+        sync_rankings(rank_year, workers=max(2, args.workers))
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! 공식 랭킹 갱신 실패 — 기존 파일 유지: {e}", flush=True)
+
     if args.rank_only:
         with open(os.path.join(DATA, "tournaments.json"), encoding="utf-8") as f:
             tindex = json.load(f)
@@ -1315,7 +1543,8 @@ def main():
                      for t in tindex}
         season = max((int(t.get("year") or 0) for t in tindex), default=0)
         sstats = season_rank_stats(tindex, season)
-        attach_rank_scores(index, tmeta, tname_map, season_stats=sstats)
+        divnames = division_names(tindex)
+        attach_rank_scores(index, tmeta, tname_map, season_stats=sstats, divnames=divnames)
         with open(os.path.join(DATA, "players.json"), "w", encoding="utf-8") as f:
             json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
         # meta.json에도 시즌 연도를 남겨 앱이 "2026 시즌 랭킹"으로 표시하게 한다
@@ -1530,7 +1759,8 @@ def main():
     tname_map = {t["name"]: {"name": t["name"], "lastGameDay": t.get("lastGameDay")}
                  for t in tindex}
     season = max((int(t.get("year") or 0) for t in tindex), default=0)
-    attach_rank_scores(index, tmeta, tname_map, season_stats=season_rank_stats(tindex, season))
+    attach_rank_scores(index, tmeta, tname_map, season_stats=season_rank_stats(tindex, season),
+                       divnames=division_names(tindex))
 
     meta = {
         "updatedAt": datetime.now(KST).isoformat(timespec="seconds"),
