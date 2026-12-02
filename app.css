@@ -269,6 +269,8 @@ select, input { font: inherit; color: inherit; }
 .level-info { font-size: 11px; color: var(--dim); display: flex; gap: 10px; flex-wrap: wrap; }
 .level-info b { color: #b9c9e2; }
 
+#bracketBody.loading { opacity: .45; transition: opacity .15s; }
+
 .bracket-scroll {
   overflow-x: auto; overflow-y: hidden; padding-bottom: 8px;
   border-radius: var(--r); scrollbar-width: thin;

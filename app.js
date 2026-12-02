@@ -335,6 +335,15 @@ function fmtMedals(f) {
   return `금${f.gold} 은${f.silver} 동${f.bronze}`;
 }
 
+/**
+ * 대진표용 예측 — 1:1 매치업(runMatchup)과 완전히 같은 predict()를 같은 입력으로 호출한다.
+ * 상세 JSON은 drawBracket()에서 미리 로드해 DATA.details 캐시에 들어 있으므로 동기 호출이 가능하다.
+ */
+function predictPA(aIdx, bIdx) {
+  const r = predict(aIdx, bIdx, DATA.details[aIdx] || null, DATA.details[bIdx] || null);
+  return r.pA;
+}
+
 /* ---------------------------------------------------------------- tab switching */
 function setTab(name) {
   state.tab = name;
@@ -718,7 +727,30 @@ async function openBracket(gid, levelCode) {
   renderBracketTab();
 }
 
+/* 대진표 전환 시 비동기 로딩이 겹쳐 이전 요청이 뒤늦게 덮어쓰는 것을 막는 요청 토큰 */
+let bracketReq = 0;
+
+function levelPlayerIdxs(level) {
+  const set = new Set();
+  for (const m of (level.matches || [])) {
+    if (m.left && m.left.idx) set.add(String(m.left.idx));
+    if (m.right && m.right.idx) set.add(String(m.right.idx));
+  }
+  for (const p of (level.players || [])) {
+    if (p && p.idx) set.add(String(p.idx));
+  }
+  return [...set];
+}
+
+/** 대진표에 등장하는 모든 선수의 상세 JSON을 1:1 매치업과 같은 로더(getDetail)로 병렬 선로딩 */
+async function preloadLevelDetails(level) {
+  const idxs = levelPlayerIdxs(level);
+  await Promise.all(idxs.map((idx) => getDetail(idx)));
+  return idxs.length;
+}
+
 async function drawBracket() {
+  const req = ++bracketReq;
   const t = DATA.tIndex[state.gid];
   const body = $('#bracketBody'), empty = $('#bracketEmpty');
   if (!t || !state.levelCode) return;
@@ -740,12 +772,18 @@ async function drawBracket() {
     return;
   }
   const data = await getBracket(state.gid, dv.code);
+  if (req !== bracketReq) return;
   if (!data) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
   const div = data.divisions ? data.divisions.find((d) => d.code === dv.code)
     : (data.division && data.division.code === dv.code ? data.division : null);
   const level = div && div.levels.find((l) => l.levelCode === state.levelCode);
+  if (req !== bracketReq) return;
   if (!level) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
   body.classList.remove('hidden'); empty.classList.add('hidden');
+  // 1:1 매치업과 같은 계산식을 쓰려면 상세 기록(전적·맞대결·기술)이 먼저 있어야 한다
+  body.classList.add('loading');
+  try { await preloadLevelDetails(level); } finally { body.classList.remove('loading'); }
+  if (req !== bracketReq) return;
   renderBracket(level);
 }
 
@@ -783,8 +821,8 @@ function buildTree(level) {
         winnerIdx = s.actual.winner === 'L' ? s.left : s.right;
         s.pred = { decided: true, actual: true, p: null };
       } else if (s.left && s.right) {
-        const pa = pIdx(s.left), pb = pIdx(s.right);
-        const p = logistic(3.4 * (strength(pa) - strength(pb)));
+        // 1:1 매치업 예측 엔진과 동일한 함수 — 예측 승자·승률이 소수점 반올림까지 일치한다
+        const p = predictPA(s.left, s.right);
         winnerIdx = p >= 0.5 ? s.left : s.right;
         s.pred = { decided: false, actual: false, p, pA: p };
       } else if (s.left || s.right) {
