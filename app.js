@@ -144,40 +144,58 @@ function searchPlayers(q, limit = 40) {
 function recText(p) {
   if (!p) return '기록 없음';
   if (p.w == null) return '전산망 기록 없음';
-  return `${p.w}승 ${p.l}패${p.rate != null ? ` (${p.rate}%)` : ''}`;
+  const tail = p.rs === 'm' ? ' · 경기 로그' : '';
+  return `${p.w}승 ${p.l}패${p.rate != null ? ` (${p.rate}%)` : ''}${tail}`;
 }
 
-/* ---------------------------------------------------------------- rating */
+/* ---------------------------------------------------------------- rating
+   원칙
+   1) "기록 없음"은 "평균"이 아니라 "미검증"이다. 중립값 0.5를 주면 전적이 많은
+      선수가 무기록 선수에게 밀리므로, 무기록은 낮은 기본값(PRIOR_RATE)에서 출발한다.
+   2) 표본이 적은 지표는 표본 보정(베이즈 평활)을 거쳐, 1~3승짜리 선수가 다전
+      선수를 앞서지 못하게 한다.
+   3) 데이터가 없는 항목은 가중 합계에서 빼고, 남은 항목의 가중치를 다시 1로
+      맞춘다(재정규화). 없는 데이터가 0점처럼 깎아먹지 않게 한다.
+*/
+const PRIOR_RATE = 0.25;   // 전산망 기록 0건(미출전·신예) 기본 승률
+const RATE_PRIOR_W = 2;    // 베이즈 보정: (w+2)/(w+l+6)
+const RATE_PRIOR_G = 6;
+
+function hasRecord(p) {
+  return !!(p && p.w != null && (p.w + p.l) > 0);
+}
 function smoothedRate(p) {
-  if (!p || p.w == null) return 0.5;
-  const g = p.w + p.l;
-  return (p.w + 10) / (g + 20);
+  if (!hasRecord(p)) return PRIOR_RATE;
+  return (p.w + RATE_PRIOR_W) / (p.w + p.l + RATE_PRIOR_G);
 }
-function medalScore(p) {
+function medalScore(p) {   // 대진표 간이 강도용 입상 점수(0~1)
   if (!p) return 0;
-  return clamp(((p.g || 0) * 3 + (p.s || 0) * 2 + (p.bz || 0)) / 10, 0, 1);
+  const pts = (p.g || 0) * 3 + (p.s || 0) * 2 + (p.bz || 0);
+  return pts ? 1 - Math.exp(-pts / 6) : 0;
 }
-function finishRate(p) {
+/** 승리 방식 분포 — 표본 보정(1~3승의 100%를 그대로 믿지 않는다) */
+function methodProfile(p) {
   const w = (p && p.wm && p.wm.w) || null;
-  if (!w) return 0.35;
-  const tot = (w['한판'] || 0) + (w['절반'] || 0) + (w['지도'] || 0) + (w['기타'] || 0);
-  if (!tot) return 0.35;
-  return (w['한판'] || 0) / tot;
+  const n = w ? ['한판', '절반', '지도', '기타'].reduce((s2, k) => s2 + (w[k] || 0), 0) : 0;
+  if (!n) return { ippon: null, waza: null, shido: null, etc: null, wins: 0, denom: 0 };
+  const d = n + 4;   // 1승 100% → 50%, 다전 선수는 실제 비율로 수렴
+  return {
+    ippon: ((w['한판'] || 0) + 1.5) / d,
+    waza: ((w['절반'] || 0) + 0.8) / d,
+    shido: ((w['지도'] || 0) + 0.5) / d,
+    etc: ((w['기타'] || 0) + 0.5) / d,
+    wins: n, denom: d,
+  };
+}
+/** 한판 결정력(0~1). 산출 불가(경기 기록 0건)면 null → 비교 항목에서 제외 */
+function finishRate(p) {
+  return methodProfile(p).ippon;
 }
 /** 대진표용 간이 강도(0~1) */
 function strength(p) {
-  return 0.50 * smoothedRate(p) + 0.30 * medalScore(p) + 0.20 * finishRate(p);
-}
-function methodProfile(p) {
-  const w = (p && p.wm && p.wm.w) || { '한판': 0, '절반': 0, '지도': 0, '기타': 0 };
-  const tot = Object.values(w).reduce((a, b) => a + b, 0) || 1;
-  return {
-    ippon: (w['한판'] || 0) / tot,
-    waza: (w['절반'] || 0) / tot,
-    shido: (w['지도'] || 0) / tot,
-    etc: (w['기타'] || 0) / tot,
-    total: tot,
-  };
+  const s = smoothedRate(p), m = medalScore(p), f = finishRate(p);
+  if (f == null) return 0.62 * s + 0.38 * m;   // 한판 결정력 자료가 없으면 전적·입상만
+  return 0.52 * s + 0.30 * m + 0.18 * f;
 }
 
 const MEDAL_W = { '금메달': 3, '은메달': 2, '동메달': 1 };
@@ -192,22 +210,23 @@ function recency(dateStr, now = Date.now()) {
   return 0.3;
 }
 
+/** 최근 입상 점수 — 입상이 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다) */
 function formScore(detail) {
-  if (!detail) return { norm: 0.35, pts: 0, medals: 0 };
-  let pts = 0, n = 0;
-  for (const m of (detail.med || [])) {
+  let pts = 0, n = 0, gold = 0, silver = 0, bronze = 0;
+  for (const m of ((detail && detail.med) || [])) {
     const w = MEDAL_W[m.r];
     if (!w) continue;
     const t = DATA.tIndex[m.g];
-    const date = t ? t.lastGameDay : '';
+    const date = (t && t.lastGameDay) || (m.y ? `${m.y}-07-01` : '');
     pts += w * recency(date);
     n += 1;
+    if (w === 3) gold += 1; else if (w === 2) silver += 1; else bronze += 1;
   }
-  // 최근 8강 이상 성적은 소폭 가산
-  for (const a of (detail.ach || [])) {
-    if (!MEDAL_W[a.r] && /8강|16강/.test(a.r || '')) pts += 0.15 * recency('');
+  // 8강·16강 성적은 소폭 가산(연도만 있으므로 그 해 중간을 기준일로 본다)
+  for (const a of ((detail && detail.ach) || [])) {
+    if (!MEDAL_W[a.r] && /8강|16강/.test(a.r || '')) pts += 0.15 * recency(a.y ? `${a.y}-07-01` : '');
   }
-  return { norm: clamp(pts / 9, 0, 1), pts, medals: n };
+  return { norm: pts > 0 ? 1 - Math.exp(-pts / 4) : 0, pts, medals: n, gold, silver, bronze };
 }
 
 function shidoRate(p) {
@@ -238,62 +257,82 @@ function techOverlap(aWinList, bLossList) {
 function predict(aIdx, bIdx, aDetail, bDetail) {
   const a = pIdx(aIdx) || {}, b = pIdx(bIdx) || {};
   const aD = aDetail || {}, bD = bDetail || {};
-  const aHas = !!(aDetail && aDetail.skills && aDetail.skills.win && aDetail.skills.win.length);
-  const bHas = !!(bDetail && bDetail.skills && bDetail.skills.win && bDetail.skills.win.length);
+  const aKnown = !!aDetail, bKnown = !!bDetail;          // 상세 파일 유무
+  const aHas = !!(aD.skills && aD.skills.win && aD.skills.win.length);
+  const bHas = !!(bD.skills && bD.skills.win && bD.skills.win.length);
 
   const comp = [];
-  // 1) 최근 입상 점수
+  // 1) 최근 입상 점수 — 양쪽 모두 입상 0건일 때만 비교 제외
   const af = formScore(aDetail), bf = formScore(bDetail);
   comp.push({
     key: 'form', label: '최근 입상 점수', w: 0.28,
     a: af.norm, b: bf.norm,
-    note: `금3·은2·동1점 × 최근성 가중 · ${af.medals}건 / ${bf.medals}건`,
+    muted: !(aKnown && bKnown) || !(af.medals || bf.medals),
+    note: `금3·은2·동1점 × 최근성 · A ${af.medals}건${af.medals ? `(${fmtMedals(af)})` : ''} / ` +
+      `B ${bf.medals}건${bf.medals ? `(${fmtMedals(bf)})` : ''}`,
   });
-  // 2) 통산 전적
+  // 2) 통산 전적 — 무기록은 기본 25%에서 출발
   comp.push({
     key: 'record', label: '통산 전적(보정 승률)', w: 0.15,
     a: smoothedRate(a), b: smoothedRate(b),
-    note: `${recText(a)} / ${recText(b)}`,
+    note: `${recText(a)} / ${recText(b)}` +
+      `${!hasRecord(a) || !hasRecord(b) ? ' · 무기록은 기본 25%' : ''}`,
   });
-  // 3) 맞대결
+  // 3) 맞대결 — 경기 수가 적으면 가중치를 낮춘다(1경기 20%는 과하다)
   const h2h = (aD.h2h && aD.h2h[bIdx]) || (bD.h2h && bD.h2h[aIdx]) || null;
   let aw = 0, bw = 0;
   if (h2h) { aw = h2h.w || 0; bw = h2h.l || 0; }
   const meets = aw + bw;
   const h2hA = meets ? (aw + 0.5) / (meets + 1) : 0.5;
   comp.push({
-    key: 'h2h', label: '맞대결 전적', w: 0.20,
+    key: 'h2h', label: '맞대결 전적', w: meets ? 0.20 * clamp(0.55 + 0.15 * meets, 0, 1) : 0.20,
     a: h2hA, b: 1 - h2hA, muted: !meets,
     note: meets ? `${aw}승 ${bw}패 (${meets}경기)` : '맞대결 기록 없음',
   });
-  // 4) 승리 방식
+  // 4) 승리 방식(한판 결정력) — 표본 보정, 기록 없으면 비교 제외
   const am = methodProfile(a), bm = methodProfile(b);
+  const amOk = am.ippon != null, bmOk = bm.ippon != null;
   comp.push({
     key: 'finish', label: '한판 결정력(승리 방식)', w: 0.10,
-    a: am.ippon, b: bm.ippon,
-    note: `한판 ${Math.round(am.ippon * 100)}% · 절반 ${Math.round(am.waza * 100)}% · 지도 ${Math.round(am.shido * 100)}% / ` +
-      `한판 ${Math.round(bm.ippon * 100)}% · 절반 ${Math.round(bm.waza * 100)}% · 지도 ${Math.round(bm.shido * 100)}%`,
+    a: amOk ? am.ippon : 0, b: bmOk ? bm.ippon : 0,
+    muted: !(amOk && bmOk),
+    note: amOk
+      ? `A 한판 ${Math.round(am.ippon * 100)}%·절반 ${Math.round(am.waza * 100)}% (${am.wins}승) / ` +
+        (bmOk ? `B 한판 ${Math.round(bm.ippon * 100)}%·절반 ${Math.round(bm.waza * 100)}% (${bm.wins}승)` : 'B 경기 기록 없음')
+      : (bmOk ? `A 경기 기록 없음 / B 한판 ${Math.round(bm.ippon * 100)}% (${bm.wins}승)` : '양쪽 경기 기록 없음'),
   });
-  // 5) 기술 상성
+  // 5) 기술 상성 — 양쪽 기술 자료가 있을 때만, 표본이 적으면 가중치를 낮춘다
   const ovA = techOverlap(aD.skills?.win, bD.skills?.loss);
   const ovB = techOverlap(bD.skills?.win, aD.skills?.loss);
   const sumQ = ovA.q + ovB.q || 1;
   const techA = ovA.q / sumQ, techB = ovB.q / sumQ;
+  const techN = Math.min(aD.skills?.wt || 0, bD.skills?.lt || 0, bD.skills?.wt || 0, aD.skills?.lt || 0);
+  const techOk = aHas && bHas && (ovA.q > 0 || ovB.q > 0);
   comp.push({
-    key: 'tech', label: '기술 상성', w: 0.27,
-    a: techA, b: techB, muted: !(aHas && bHas),
-    note: (aHas && bHas)
+    key: 'tech', label: '기술 상성', w: techOk ? 0.27 * clamp(techN / 12, 0.4, 1) : 0.27,
+    a: techA, b: techB, muted: !techOk,
+    note: techOk
       ? `A 주특기 → B 약점 적중 ${Math.round(ovA.q * 100)} · B 주특기 → A 약점 적중 ${Math.round(ovB.q * 100)}`
       : '기술 데이터 부족(일부 선수 기록 없음)',
   });
 
+  // 데이터가 있는 항목만으로 가중치를 재정규화한다.
+  let wsum = 0;
+  comp.forEach((c) => { c.muted = !!c.muted; if (!c.muted) wsum += c.w; });
   let D = 0;
-  comp.forEach((c) => { c.diff = c.a - c.b; c.contrib = c.w * c.diff; D += c.contrib; });
-  const k = 5.2;
-  let pA = logistic(k * D);
-  if (!aHas && !bHas) pA = 0.5 + (pA - 0.5) * 0.6;
-  pA = clamp(pA, 0.03, 0.97);
-  return { comp, pA, pB: 1 - pA, D, h2h: { aw, bw, meets, list: h2h?.m || [] }, ovA, ovB, aHas, bHas };
+  comp.forEach((c) => {
+    c.diff = (c.a || 0) - (c.b || 0);
+    c.wEff = c.muted || !wsum ? 0 : c.w / wsum;
+    c.contrib = c.wEff * c.diff;
+    D += c.contrib;
+  });
+  const k = 4.6;
+  const pA = clamp(logistic(k * D), 0.03, 0.97);
+  return { comp, pA, pB: 1 - pA, D, wsum, h2h: { aw, bw, meets, list: h2h?.m || [] }, ovA, ovB, aHas, bHas };
+}
+
+function fmtMedals(f) {
+  return `금${f.gold} 은${f.silver} 동${f.bronze}`;
 }
 
 /* ---------------------------------------------------------------- tab switching */
@@ -433,30 +472,41 @@ async function runMatchup() {
   const grade = gap > 0.28 ? '우세' : gap > 0.12 ? '근소 우세' : '접전';
   $('#verdictLine').innerHTML = `<span class="w">${esc(winner.n || '')}</span> 승리 예상 <span style="color:#63748f">·</span> ${grade} (${Math.round(winP * 100)}%)`;
   $('#verdictSub').textContent = `${A.n} ${recText(A)} vs ${B.n} ${recText(B)} · 전산망 기록 기준`;
+  const missTxt = $('#dataMissingNote');
+  if (missTxt) {
+    const miss = [];
+    if (!aD) miss.push(A.n || 'A');
+    if (!bD) miss.push(B.n || 'B');
+    missTxt.textContent = miss.length ? `${miss.join('·')} 선수는 전산망 상세 기록이 없습니다.` : '';
+    missTxt.classList.toggle('hidden', !miss.length);
+  }
 
   // breakdown
   const bd = $('#breakdown');
   bd.innerHTML = '';
   r.comp.forEach((c) => {
-    const row = el('div', 'bd-row');
+    const row = el('div', 'bd-row' + (c.muted ? ' muted' : ''));
     const d = c.contrib * 100;
     const cls = d > 0.4 ? 'pos' : d < -0.4 ? 'neg' : 'zero';
+    const wTxt = c.muted ? '가중 제외' : `가중 ${Math.round(c.wEff * 100)}%`;
     row.innerHTML = `
       <div class="bd-top">
-        <span class="lbl">${esc(c.label)} <span style="color:#3d4f6b">가중 ${Math.round(c.w * 100)}%</span></span>
-        <span class="delta ${cls}">${d > 0 ? 'A +' : d < 0 ? 'B +' : '±'}${Math.abs(d).toFixed(1)}점</span>
+        <span class="lbl">${esc(c.label)} <span style="color:#3d4f6b">${wTxt}</span></span>
+        <span class="delta ${cls}">${c.muted ? '자료 없음' : (d > 0 ? 'A +' : d < 0 ? 'B +' : '±') + Math.abs(d).toFixed(1) + '점'}</span>
       </div>
       <div class="bd-bars">
-        <div class="bd-bar a"><i style="width:${c.a * 100}%"></i></div>
-        <div class="bd-bar b"><i style="width:${c.b * 100}%"></i></div>
+        <div class="bd-bar a"><i style="width:${(c.a || 0) * 100}%"></i></div>
+        <div class="bd-bar b"><i style="width:${(c.b || 0) * 100}%"></i></div>
       </div>
       <div class="bd-note">${esc(c.note)}</div>`;
     bd.appendChild(row);
   });
 
-  const totalD = r.comp.reduce((s2, c) => s2 + c.contrib, 0) * 100;
+  const activeN = r.comp.filter((c) => !c.muted).length;
+  const totalD = r.D * 100;
   bd.appendChild(el('div', 'bd-note',
-    `가중 합계 ${totalD >= 0 ? 'A ' : 'B '}${Math.abs(totalD).toFixed(1)}점 → 승률 ${Math.round(r.pA * 100)}% (로지스틱 변환)`));
+    `비교 항목 ${activeN}/${r.comp.length}개 · 가중 평균 ${totalD >= 0 ? 'A ' : 'B '}${Math.abs(totalD).toFixed(1)} → 승률 ${Math.round(r.pA * 100)}% (로지스틱 변환)` +
+    (activeN ? '' : ' · 비교할 자료가 없어 50%로 계산')));
 
   // skills
   renderTech(aD, bD, A, B, r);

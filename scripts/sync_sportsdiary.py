@@ -55,6 +55,8 @@ EXCLUDE_HINTS = ("생활체육", "동호인", "시장배", "시장기", "교육�
 
 _cache_lock = threading.Lock()
 STATS = {"req": 0, "err": 0, "cached": 0}
+# 상세 파일을 대량으로 채울 때는 이미 받아 둔 응답을 길게 재사용한다(서버 부담·시간 절약).
+CACHE_TTL_FLOOR = 0
 
 
 # --------------------------------------------------------------------------- net
@@ -100,6 +102,7 @@ def _cached(key: str, ttl: float, producer):
 
 
 def post_form(path: str, data: dict, ref: str, ttl: float = 0) -> str:
+    ttl = max(ttl, CACHE_TTL_FLOOR)
     def go():
         body = urllib.parse.urlencode(data).encode()
         return _http(HOST + path, body, {
@@ -291,13 +294,23 @@ def fetch_medals(idx: str, since: str = "2023-01-01") -> list[dict]:
                       "Level": "", "Selschgubun": "schuser", "Txtname": hexidx(idx)},
                      "/M_Player/Record/record-srch-winner.asp", ttl=43200)
     a = _arrays(html, ["iGameScoreIDX", "iGameTitleIDX", "iTeamNm", "iTitleResultName",
-                       "iTeamGbName", "iLevelName", "iGroupGameGbName", "iGameYyyy"])
+                       "iTeamGbName", "iLevelName", "iGroupGameGbName"])
+    # 대회명은 본문 섹션(<section id="대회ID"><h3><span>기간</span><span>대회명</span>)에 있다.
+    # 수집 목록에 없는 대회(예: 선발전·전국대회)도 이름과 연도를 여기서 얻는다.
+    secs = {}
+    for mm in re.finditer(r'<section id="(\d+)">\s*<h3>\s*<span>([^<]*)</span>\s*<span>([^<]*)</span>',
+                          html):
+        secs[mm.group(1)] = {"range": mm.group(2).strip(), "name": mm.group(3).strip()}
     rows = []
     for i, gid in enumerate(a["iGameTitleIDX"]):
         def g(k):
             return a[k][i] if i < len(a[k]) else ""
+        sec = secs.get(str(gid), {})
+        name = sec.get("name", "")
+        ym = re.search(r"(20\d\d)", name or "")
         rows.append({"gid": gid, "result": g("iTitleResultName"), "division": g("iTeamGbName"),
-                     "level": g("iLevelName"), "team": g("iTeamNm"), "scoreIdx": g("iGameScoreIDX")})
+                     "level": g("iLevelName"), "team": g("iTeamNm"), "scoreIdx": g("iGameScoreIDX"),
+                     "name": name, "year": ym.group(1) if ym else ""})
     return rows
 
 
@@ -720,7 +733,6 @@ def enrich_players(ids: dict[str, dict], featured_players: set[str], workers: in
 
 def build_h2h(collected: dict[str, dict]) -> dict:
     pairs: dict[str, list] = {}
-
     def key(a: str, b: str) -> str:
         return f"{a}-{b}" if a <= b else f"{b}-{a}"
 
@@ -747,6 +759,167 @@ def build_h2h(collected: dict[str, dict]) -> dict:
     return pairs
 
 
+def medal_counts(medals):
+    """입상 이력 → 금/은/동 개수"""
+    c = {"g": 0, "s": 0, "b": 0}
+    for m in medals or []:
+        r = m.get("result") or ""
+        if "금" in r:
+            c["g"] += 1
+        elif "은" in r:
+            c["s"] += 1
+        elif "동" in r:
+            c["b"] += 1
+    return c
+
+
+def apply_detail(idx: str, rec: dict, entry: dict, tname: dict, h2h: dict,
+                 wm: dict) -> tuple[dict, bool]:
+    """선수 1명의 수집 결과를 색인 항목(entry)에 반영하고 상세 파일 본문을 만든다.
+
+    반환 (detail, ok) — ok=False 면 쓸 만한 자료가 하나도 없어 파일을 쓰지 않는다.
+    """
+    prof = rec.get("profile") or {}
+    total = rec.get("total") or {}
+    sk = rec.get("skills") or {}
+    medals = rec.get("medals") or []
+    acks = rec.get("achievements") or []
+    name = prof.get("name") or rec.get("name")
+    team = prof.get("team") or ""
+    has_any = bool(total.get("games") is not None or medals or sk.get("win") or sk.get("loss")
+                   or acks or prof.get("name"))
+    if name:
+        entry["n"] = name
+    entry.update({"t": team or entry.get("t", ""), "b": prof.get("birth") or entry.get("b")})
+    if total.get("games") is not None:
+        entry.update({"w": total["wins"], "l": total["losses"], "rate": total.get("winRate", 0)})
+    mc = medal_counts(medals)
+    entry.update({"g": mc["g"], "s": mc["s"], "bz": mc["b"]})
+    entry["tw"] = [[x["tech"], x["n"]] for x in sk.get("win", [])[:3]]
+    entry["tl"] = [[x["tech"], x["n"]] for x in sk.get("loss", [])[:3]]
+    if idx in wm:
+        entry["wm"] = wm[idx]
+
+    # 맞대결(상대별 승/패 + 최근 경기)
+    mine = {}
+    for key, meets in h2h.items():
+        a, b = key.split("-")
+        if idx not in (a, b):
+            continue
+        opp = b if a == idx else a
+        wins = sum(1 for m in meets if m["winner"] == idx)
+        mine[opp] = {
+            "w": wins, "l": len(meets) - wins,
+            "m": [{"d": m["date"], "g": m["gid"], "t": tname.get(m["gid"], m["tournament"]),
+                   "w": m["winner"], "m": m["method"], "r": m["round"], "lv": m["level"]}
+                  for m in meets[:5]],
+        }
+
+    detail = {
+        "i": idx, "n": name, "t": team, "b": prof.get("birth"),
+        "div": rec.get("division") or entry.get("div"),
+        "lv": rec.get("level") or entry.get("lv"), "tg": rec.get("teamGb") or entry.get("tg"),
+        "rec": ({"g": total.get("games"), "w": total.get("wins"), "l": total.get("losses"),
+                 "r": total.get("winRate")} if total.get("games") is not None else None),
+        "skills": {"win": [[x["tech"], x["n"]] for x in sk.get("win", [])],
+                   "loss": [[x["tech"], x["n"]] for x in sk.get("loss", [])],
+                   "wt": sk.get("winTotal", 0), "lt": sk.get("lossTotal", 0)},
+        "med": [{"g": m.get("gid"), "n": tname.get(m.get("gid"), "") or m.get("name", ""), "r": m.get("result"),
+                 "l": m.get("level"), "d": m.get("division"), "y": m.get("year") or ""}
+                for m in medals],
+        "ach": [{"n": a.get("tournament"), "r": a.get("result"), "l": a.get("level"),
+                 "y": a.get("year")} for a in acks],
+        "h2h": mine,
+        "syncedAt": datetime.now(KST).isoformat(timespec="seconds"),
+    }
+    return detail, has_any
+
+
+def fetch_detail_bundle(idx: str) -> dict:
+    """선수 1명 상세 5종(프로필·통산전적·기술·입상·대회성적) — 실패 항목은 None"""
+    out: dict[str, object] = {}
+    for key, fn in (("profile", fetch_profile), ("total", fetch_total),
+                    ("skills", fetch_skills), ("medals", fetch_medals),
+                    ("achievements", fetch_gameresults)):
+        try:
+            out[key] = fn(idx)
+            out[key + "_ok"] = True
+        except Exception:  # noqa: BLE001
+            out[key] = None
+            out[key + "_ok"] = False
+            with _cache_lock:
+                STATS["err"] += 1
+    return out
+
+
+def fill_details(index: dict, tname: dict, h2h: dict, wm: dict, budget_s: int = 1500,
+                 max_n: int = 0, workers: int = 8, include_existing: bool = False) -> int:
+    """경기 기록이 있는데 상세 파일이 없는 선수를 채운다.
+
+    Actions 작업 시간이 넘치지 않도록 시간 예산(budget_s) 안에서만 돌고,
+    남은 선수는 다음 실행에서 이어서 채운다(파일이 있으면 건너뛴다).
+    """
+    det_dir = os.path.join(DATA, "player")
+    os.makedirs(det_dir, exist_ok=True)
+    targets = [i for i in index
+               if include_existing or not os.path.exists(os.path.join(det_dir, f"{i}.json"))]
+
+    def wm_wins(i: str) -> int:
+        w = (index[i].get("wm") or {}).get("w") or {}
+        return sum(w.values()) if w else 0
+
+    # 자료가 많은(= 실제로 여러 경기를 뛴) 선수부터 채운다.
+    targets.sort(key=lambda i: (-wm_wins(i), i))
+    if max_n:
+        targets = targets[:max_n]
+    total_n = len(targets)
+    if not total_n:
+        print("[i] 상세 보충 대상 없음", flush=True)
+        return 0
+    print(f"[i] 상세 보충 시작 대상 {total_n}명 (예산 {budget_s}s, workers {workers})", flush=True)
+
+    t0 = time.time()
+    done = [0]
+    written = [0]
+    lock = threading.Lock()
+
+    def work(idx: str):
+        rec = fetch_detail_bundle(idx)
+        entry = index[idx]
+        detail, ok = apply_detail(idx, rec, entry, tname, h2h, wm)
+        if ok:
+            with open(os.path.join(det_dir, f"{idx}.json"), "w", encoding="utf-8") as f:
+                json.dump(detail, f, ensure_ascii=False, separators=(",", ":"))
+            entry["det"] = 1
+        with lock:
+            done[0] += 1
+            if ok:
+                written[0] += 1
+            if done[0] % 100 == 0:
+                print(f"    {done[0]}/{total_n} (저장 {written[0]}) {time.time() - t0:.0f}s", flush=True)
+
+    with ThreadPoolExecutor(max_workers=max(2, workers)) as ex:
+        futs = {ex.submit(work, i) for i in targets}
+        for f in futs:
+            f.add_done_callback(lambda _f: None)
+        for f in futs:
+            if time.time() - t0 > budget_s:
+                break
+        # 남은 작업을 예산까지만 기다린다.
+        for f in futs:
+            left = budget_s - (time.time() - t0)
+            if left <= 0:
+                break
+            try:
+                f.result(timeout=left)
+            except Exception:  # noqa: BLE001
+                pass
+        ex.shutdown(wait=False, cancel_futures=True)
+    print(f"[i] 상세 보충 완료 저장 {written[0]}명 / 시도 {done[0]}명 / 대상 {total_n}명 "
+          f"({time.time() - t0:.0f}s)", flush=True)
+    return written[0]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="오래된 대회까지 다시 수집")
@@ -761,7 +934,29 @@ def main():
                     help="선수 상세를 재사용할 최대 나이(시간)")
     ap.add_argument("--featured-max-age", type=float, default=3,
                     help="현재 대회 출전자 상세를 다시 받는 최소 간격(시간)")
+    ap.add_argument("--fill-details", action="store_true",
+                    help="상세 파일이 없는 선수(경기 기록 보유)를 시간 예산 안에서 채운다")
+    ap.add_argument("--detail-budget", type=int, default=1500,
+                    help="--fill-details 시간 예산(초). Actions 60분 제한 안에서 끝나게")
+    ap.add_argument("--detail-max", type=int, default=0,
+                    help="--fill-details 1회 최대 인원(0=예산까지)")
+    ap.add_argument("--cache-days", type=float, default=0,
+                    help="이미 받은 응답을 재사용할 최대 일수(대량 보충 시 서버 부담 완화)")
+    ap.add_argument("--details-only", action="store_true",
+                    help="대회·선수 재수집 없이 상세 파일 보충만 한다(--fill-details 포함)")
+    ap.add_argument("--rewrite-details", action="store_true",
+                    help="이미 있는 상세 파일까지 다시 만든다(캐시 사용, 스키마 보강용)")
     args = ap.parse_args()
+
+    global CACHE_TTL_FLOOR
+    if args.details_only:
+        args.skip_collect = True
+        args.no_player_stats = True
+        args.fill_details = True
+    if args.rewrite_details:
+        args.fill_details = True
+    if args.cache_days > 0:
+        CACHE_TTL_FLOOR = args.cache_days * 86400
 
     os.makedirs(DATA, exist_ok=True)
     t0 = time.time()
@@ -859,18 +1054,6 @@ def main():
                                                   "l": {"한판": 0, "절반": 0, "지도": 0, "기타": 0}})
                         rec[side][bucket] += 1
 
-    def medal_counts(medals):
-        c = {"g": 0, "s": 0, "b": 0}
-        for m in medals:
-            r = m.get("result") or ""
-            if "금" in r:
-                c["g"] += 1
-            elif "은" in r:
-                c["s"] += 1
-            elif "동" in r:
-                c["b"] += 1
-        return c
-
     # ---- 상세 파일(player/{idx}.json): 기술·입상·맞대결 ----
     det_dir = os.path.join(DATA, "player")
     os.makedirs(det_dir, exist_ok=True)
@@ -898,62 +1081,36 @@ def main():
 
     detail_count = 0
     for idx, rec in rich.items():
-        prof = rec.get("profile") or {}
-        total = rec.get("total") or {}
-        sk = rec.get("skills") or {}
-        medals = rec.get("medals") or []
-        acks = rec.get("achievements") or []
-        name = prof.get("name") or rec.get("name")
-        team = prof.get("team") or ""
-        entry = index.setdefault(idx, {"n": name, "t": "", "b": None, "div": rec.get("division"),
-                                       "lv": rec.get("level"), "tg": rec.get("teamGb"), "det": 0})
-        entry.update({"n": name, "t": team, "b": prof.get("birth"), "det": 1})
-        if total.get("games") is not None:
-            entry.update({"w": total["wins"], "l": total["losses"], "rate": total.get("winRate", 0)})
-        mc = medal_counts(medals)
-        entry.update({"g": mc["g"], "s": mc["s"], "bz": mc["b"]})
-        entry["tw"] = [[x["tech"], x["n"]] for x in sk.get("win", [])[:3]]
-        entry["tl"] = [[x["tech"], x["n"]] for x in sk.get("loss", [])[:3]]
-        if idx in wm:
-            entry["wm"] = wm[idx]
-
-        # 맞대결(상대별 승/패 + 최근 경기)
-        mine = {}
-        for key, meets in h2h.items():
-            a, b = key.split("-")
-            if idx not in (a, b):
-                continue
-            opp = b if a == idx else a
-            wins = sum(1 for m in meets if m["winner"] == idx)
-            mine[opp] = {
-                "w": wins, "l": len(meets) - wins,
-                "m": [{"d": m["date"], "g": m["gid"], "t": tname.get(m["gid"], m["tournament"]),
-                       "w": m["winner"], "m": m["method"], "r": m["round"], "lv": m["level"]}
-                      for m in meets[:5]],
-            }
-
-        detail = {
-            "i": idx, "n": name, "t": team, "b": prof.get("birth"),
-            "div": rec.get("division"), "lv": rec.get("level"), "tg": rec.get("teamGb"),
-            "rec": ({"g": total.get("games"), "w": total.get("wins"), "l": total.get("losses"),
-                     "r": total.get("winRate")} if total.get("games") is not None else None),
-            "skills": {"win": [[x["tech"], x["n"]] for x in sk.get("win", [])],
-                       "loss": [[x["tech"], x["n"]] for x in sk.get("loss", [])],
-                       "wt": sk.get("winTotal", 0), "lt": sk.get("lossTotal", 0)},
-            "med": [{"g": m.get("gid"), "n": tname.get(m.get("gid"), ""), "r": m.get("result"),
-                     "l": m.get("level"), "d": m.get("division")} for m in medals],
-            "ach": [{"n": a.get("tournament"), "r": a.get("result"), "l": a.get("level"),
-                     "y": a.get("year")} for a in acks],
-            "h2h": mine,
-            "syncedAt": datetime.now(KST).isoformat(timespec="seconds"),
-        }
+        entry = index.setdefault(idx, {"n": rec.get("name"), "t": "", "b": None,
+                                       "div": rec.get("division"), "lv": rec.get("level"),
+                                       "tg": rec.get("teamGb"), "det": 0})
+        detail, ok = apply_detail(idx, rec, entry, tname, h2h, wm)
+        if not ok:
+            continue
         with open(os.path.join(det_dir, f"{idx}.json"), "w", encoding="utf-8") as f:
             json.dump(detail, f, ensure_ascii=False, separators=(",", ":"))
+        entry["det"] = 1
         detail_count += 1
+
+    # 경기 기록이 있는데 상세 파일이 아직 없는 선수를 채운다(시간 예산 안에서).
+    if args.fill_details:
+        n = fill_details(index, tname, h2h, wm, budget_s=args.detail_budget,
+                         max_n=args.detail_max, workers=max(2, args.workers),
+                         include_existing=args.rewrite_details)
+        detail_count += n
 
     for idx, v in wm.items():
         if idx in index and "wm" not in index[idx]:
             index[idx]["wm"] = v
+
+    # 통산 전적 API 값이 없어도 수집한 경기 로그(wm)가 있으면 그 승패를 쓴다.
+    # (전산망 전체 경력이 아니라 수집 대회 기준이라 app에서 "경기 로그"로 표시한다)
+    for idx, e in index.items():
+        if e.get("w") is None and e.get("wm"):
+            w = sum((e["wm"].get("w") or {}).values())
+            l = sum((e["wm"].get("l") or {}).values())
+            if w + l:
+                e.update({"w": w, "l": l, "rate": round(w * 100 / (w + l)), "rs": "m"})
 
     # 도개중 고정 선수는 상세가 없으면 색인만 보강
     for fixed in DOGAE_IDS:
@@ -975,7 +1132,7 @@ def main():
             "tournaments": len(tindex),
             "matches": sum(d.get("gameCount", 0) for d in collected.values()),
             "players": len(index),
-            "detailed": detail_count,
+            "detailed": sum(1 for e in index.values() if e.get("det")),
             "head2headPairs": len(h2h),
         },
         "stats": STATS,

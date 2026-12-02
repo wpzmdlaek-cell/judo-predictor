@@ -191,6 +191,8 @@ select, input { font: inherit; color: inherit; }
 .bd-bar i { display: block; height: 100%; width: 0; transition: width .5s ease; }
 .bd-bar.a i { background: linear-gradient(90deg, var(--a-deep), var(--a)); margin-left: auto; }
 .bd-bar.b i { background: linear-gradient(90deg, var(--b), var(--b-deep)); }
+.bd-row.muted { opacity: .55; }
+.bd-row.muted .bd-bar i { background: #334155 !important; }
 .bd-note { font-size: 10.5px; color: var(--dim); margin-top: 3px; }
 
 /* ---------- tech ---------- */
