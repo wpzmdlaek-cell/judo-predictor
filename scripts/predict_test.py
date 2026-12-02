@@ -79,6 +79,10 @@ def money(r):
     pass
 
 
+def pct(v):
+    return '—' if v is None else f'{v*100:.0f}%'
+
+
 def show(ctx, a, b, desc, chk):
     r = run(ctx, a, b)
     A, B = r['a'], r['b']
@@ -86,8 +90,8 @@ def show(ctx, a, b, desc, chk):
     print('')
     print(f"■ {A['n']}[{a}] vs {B['n']}[{b}] — {desc}")
     print(f"  전적  A {A['rec']} (입상 {A['g']}금{A['s']}은{A['bz']}동) / B {B['rec']} (입상 {B['g']}금{B['s']}은{B['bz']}동)")
-    print(f"  지표  A form={A['form']['norm']:.3f}({A['form']['medals']}건) str={A['strength']:.3f} 한판={A['mp']['ippon']*100:.0f}% | "
-          f"B form={B['form']['norm']:.3f}({B['form']['medals']}건) str={B['strength']:.3f} 한판={B['mp']['ippon']*100:.0f}%")
+    print(f"  지표  A form={A['form']['norm']:.3f}({A['form']['medals']}건) str={A['strength']:.3f} 한판={pct(A['mp']['ippon'])} | "
+          f"B form={B['form']['norm']:.3f}({B['form']['medals']}건) str={B['strength']:.3f} 한판={pct(B['mp']['ippon'])}")
     print(f"  결과  A {r['pA']*100:.1f}% : B {r['pB']*100:.1f}%  → {'A' if r['pA']>=0.5 else 'B'} 승  (가중합 {r['D']*100:+.1f})  상세={r['hasDetail']}")
     for c in r['comp']:
         flag = ' [중립제외]' if c['muted'] else ''
@@ -109,6 +113,8 @@ CASES = [
     ('48928', '28398', '동급 강자 KIM YEGOR(95승24패) vs 이규연(104승30패) → 접전(35~65%)', lambda x: 0.35 < x < 0.65),
     ('48928', '44065', '중학 -55kg 최강 vs 이유찬 → 최강 우세(>60%)', lambda x: x > 0.60),
     ('50518', '43391', '김성현(생활체육 8건 제외·전국 1건) vs 박준현(전국 4건) → 박준현 우세(<40%)', lambda x: x < 0.40),
+    ('75311', '50159', '김은빛(1승2패·3경기) vs 이예담(12승9패) → 이예담 65% 이상(김은빛 ≤35%)', lambda x: x <= 0.35),
+    ('50159', '75311', '반대 방향(이예담 65% 이상)', lambda x: x >= 0.65),
 ]
 
 if __name__ == '__main__':
