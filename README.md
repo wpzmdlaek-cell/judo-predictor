@@ -6,11 +6,17 @@
 - 라이브: https://wpzmdlaek-cell.github.io/judo-predictor/
 - 데이터 출처: 스포츠다이어리 유도 전산망 (대회 대진표·경기결과·선수 전적·기술별 득실점)
 
-## 왜 정적 JSON인가
+## 정적 JSON + 실시간 조회
 
-전산망 API는 외부 브라우저에서 직접 호출하면 CORS로 막힙니다.
-그래서 **수집 스크립트(`scripts/sync_sportsdiary.py`) → JSON DB(`data/`) → GitHub Pages** 구조로 굽습니다.
-GitHub Actions(`.github/workflows/sync.yml`)가 6시간마다 자동으로 다시 수집해 커밋합니다.
+전적·기술·맞대결까지 담은 전체 DB(대회 46개·경기 4.5만 건·선수 7,500명)는 브라우저에서 매번 받기엔 너무 큽니다.
+그래서 **수집 스크립트(`scripts/sync_sportsdiary.py`) → JSON DB(`data/`) → GitHub Pages** 구조로 굽고,
+GitHub Actions(`.github/workflows/sync.yml`)가 **30분마다** 진행 중 대회를 증분 수집해 커밋합니다.
+
+대진표 화면의 ⟳ 버튼은 이 JSON을 기다리지 않고 **스포츠다이어리 전산망을 브라우저에서 직접 조회**합니다(2026-12-02 검증).
+`judo.sportsdiary.co.kr`의 JSON 엔드포인트는 HTTPS이고 `Access-Control-Allow-Origin: *` +
+`Access-Control-Allow-Headers: Content-Type, X-Requested-With`를 돌려주므로 CORS 프록시가 필요 없습니다.
+(공개 프록시 corsproxy.io·codetabs·allorigins는 POST/응답이 모두 실패해 폴백으로 쓰지 않습니다.)
+실시간 조회가 실패하면 저장된 JSON만 갱신하고 그 사실을 토스트로 알립니다.
 
 ## 구조
 
@@ -95,10 +101,35 @@ scripts/sync_sportsdiary.py      수집기
 
 ```bash
 python3 -m http.server 8080      # 저장소 루트에서
-python3 scripts/sync_sportsdiary.py              # 증분 갱신
-python3 scripts/sync_sportsdiary.py --full       # 전체 재수집
-python3 scripts/sync_sportsdiary.py --skip-collect  # 선수 상세만 갱신
+python3 scripts/sync_sportsdiary.py                      # 증분 갱신
+python3 scripts/sync_sportsdiary.py --quick --level-workers 6   # 30분 주기용(진행 중 대회만, 1~3분)
+python3 scripts/sync_sportsdiary.py --full               # 전체 재수집
+python3 scripts/sync_sportsdiary.py --skip-collect        # 대회 수집 없이 색인·랭킹 점수만 재계산
 ```
+
+## 자동 수집 주기
+
+| 시각(KST) | 모드 | 내용 |
+| --- | --- | --- |
+| 매시 00·30분 | `--quick` | 최근 7일 안에 경기가 있던 대회(+featured)만 대진·결과 증분. 선수 상세 수집 없음 |
+| 03:15·09:15·15:15·21:15 | `full` | 전체 대회 재수집 + `--fill-details` 상세 보강 |
+| 수동 | `incremental` | 전체 증분 + 상세 보강 |
+
+`concurrency: sportsdiary-sync`로 중복 실행을 막고, 실행이 겹치면 큐에서 기다립니다.
+
+## 선수 DB 랭킹 Top 20
+
+선수 DB 탭은 종별 칩 아래에 **체급 칩**이 붙고, 고른 종별·체급의 **랭킹 Top 20**을 보여 줍니다.
+순위는 단순 승률이 아니라 `rk` 점수(0~100)로 매깁니다.
+
+- 전국 엘리트 대회 입상 점수(금3·은2·동1 × 최근성) 40%
+- 보정 승률 `(승+2)/(경기+6)` 42%
+- 경기량 `1-e^(-경기/14)` 18%
+- 1~5경기 표본은 `0.5 + 0.5×경기/6` 페널티로 하위 배치 (1승 0패가 1위로 올라오지 않음)
+
+점수는 수집기가 선수 색인(`data/players.json`의 `rk`)에 미리 계산해 넣고, 앱은 `formScore()`·`smoothedRate()`와 같은 규칙을 씁니다.
+검색창에 이름·소속을 입력하면 Top 20 제한 없이 전체 DB에서 찾습니다.
+종별·체급 라벨은 **가장 최근에 출전한 대회** 기준이라, 승급한 선수가 옛 종별 목록에 섞이지 않습니다.
 
 ## 한계 (솔직하게)
 

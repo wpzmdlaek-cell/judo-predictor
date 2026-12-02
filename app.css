@@ -531,3 +531,30 @@ select, input { font: inherit; color: inherit; }
   .gauge-nums { font-size: 22px; }
 }
 .cross-h { font-size: 11px; color: var(--muted); font-weight: 800; margin: 0 0 8px; }
+
+/* ---------- 새로고침 스피너 · 실시간 배지 (v9) ---------- */
+.ghost-btn.spinning { animation: jp-spin 900ms linear infinite; color: #7dd3fc; border-color: #2b6a94; }
+.ghost-btn:disabled { opacity: .8; }
+@keyframes jp-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+.level-info .live-badge {
+  color: #7dd3fc; font-weight: 700; font-size: 10.5px; letter-spacing: .01em;
+  background: rgba(56, 189, 248, .1); border: 1px solid rgba(56, 189, 248, .35);
+  border-radius: 999px; padding: 2px 7px;
+}
+
+/* ---------- 선수 DB 랭킹 Top 20 (v9) ---------- */
+.db-levels { margin-top: 7px; }
+.chip.lv { padding: 5px 9px; font-size: 11.5px; font-weight: 600; }
+.db-rank-head {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-size: 12px; color: var(--muted); padding: 2px 3px 4px;
+}
+.db-rank-head b { color: #d6f1ff; }
+.db-rank-head .hint { font-size: 10.5px; color: var(--dim); }
+.p-row .rank {
+  width: 26px; flex: none; text-align: center; font-size: 13px; font-weight: 900;
+  color: #7c8aa5; font-variant-numeric: tabular-nums;
+}
+.p-row .rank.r1 { font-size: 15px; }
+.p-row .rank.r2, .p-row .rank.r3 { font-size: 14px; }

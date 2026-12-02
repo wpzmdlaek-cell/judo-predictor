@@ -12,6 +12,8 @@ const DATA = {
   brackets: {},       // gid -> matches json
   details: {},        // idx -> detail json (lazy)
   detailPending: {},
+  liveLevels: {},     // 'gid/종별코드/체급코드' -> 실시간으로 다시 만든 체급 대진
+  liveAt: {},         // 'gid/종별코드/체급코드' -> 실시간 조회 시각(ms)
 };
 
 const state = {
@@ -25,6 +27,7 @@ const state = {
   levelCode: null,
   dbQuery: '',
   dbFilter: 'all',
+  dbLevel: 'all',       // 선수 DB 체급 필터 ('all' = 전체 체급)
   dbOpen: null,
   modal: null,       // 열려 있는 시트/상세 — {type:'picker',side} | {type:'dbdetail',idx}
 };
@@ -56,8 +59,15 @@ function toast(msg, ms = 2200) {
 }
 
 /* ---------------------------------------------------------------- data loads */
+/* 새로고침할 때 GitHub Actions가 방금 올린 JSON을 브라우저·서비스워커 캐시에서
+   물고 오지 않도록 ?t=타임스탬프를 붙인다. */
+let CACHE_BUST = 0;
+function withBust(path) {
+  if (!CACHE_BUST) return path;
+  return path + (path.indexOf('?') >= 0 ? '&' : '?') + 't=' + CACHE_BUST;
+}
 async function getJSON(path) {
-  const res = await fetch(path, { cache: 'no-cache' });
+  const res = await fetch(withBust(path), { cache: 'no-cache' });
   if (!res.ok) throw new Error(`${path} ${res.status}`);
   return res.json();
 }
@@ -75,8 +85,9 @@ async function loadCore() {
   tours.forEach((t) => { DATA.tIndex[t.id] = t; });
   computeNameCounts();
   const when = (meta.updatedAt || '').replace('T', ' ').slice(0, 16);
+  const live = LIVE.lastAt ? ` · 실시간 확인 ${hhmm(LIVE.lastAt)}` : '';
   $('#syncline').textContent =
-    `전산망 동기화 ${when} · 대회 ${meta.counts.tournaments} · 경기 ${meta.counts.matches.toLocaleString()}`;
+    `전산망 동기화 ${when} · 대회 ${meta.counts.tournaments} · 경기 ${meta.counts.matches.toLocaleString()}${live}`;
 }
 
 async function getDetail(idx) {
@@ -977,27 +988,34 @@ async function drawBracketNow() {
   if (!t || !state.levelCode) return;
   const dv = t.divisions[state.divisionIdx];
   const lvMeta = dv && dv.levels.find((l) => l.code === state.levelCode);
+  const liveKey = dv ? `${state.gid}/${dv.code}/${state.levelCode}` : '';
+  const liveLevel = liveKey ? DATA.liveLevels[liveKey] : null;
+  const liveAt = liveKey ? DATA.liveAt[liveKey] : 0;
   const dayTxt = lvMeta && lvMeta.day ? lvMeta.day.slice(5).replace('-', '.') : '';
-  $('#levelInfo').innerHTML = lvMeta
+  $('#levelInfo').innerHTML = (lvMeta
     ? `<span>참가 <b>${lvMeta.players}</b>명</span>` +
       `<span>경기 <b>${lvMeta.matches}</b>건</span>` +
       (dayTxt ? `<span>경기일 <b>${dayTxt}</b></span>` : '') +
       `<span>${lvMeta.completed ? '<b style="color:#34d399">대회 종료</b>'
         : (lvMeta.draw ? (lvMeta.matches ? '진행 중' : '<b style="color:#38bdf8">대진 편성</b>') : '진행/대기')}</span>`
-    : '';
+    : '') +
+    (liveAt ? `<span class="live-badge">● 실시간 ${hhmm(liveAt)} 전산망 확인</span>` : '');
 
-  if (!lvMeta || (lvMeta.matches === 0 && !lvMeta.draw)) {
+  if ((!lvMeta || (lvMeta.matches === 0 && !lvMeta.draw)) && !liveLevel) {
     body.classList.add('hidden'); empty.classList.remove('hidden');
     $('#bracketEmptyDesc').textContent =
       `전산망에 이 체급 참가 ${lvMeta ? lvMeta.players : '?'}명이 등록되어 있지만 아직 대진표가 올라오지 않았습니다. 편성이 올라오면 자동으로 표시됩니다.`;
     return;
   }
-  const data = await getBracket(state.gid, dv.code);
-  if (req !== bracketReq) return;
-  if (!data) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
-  const div = data.divisions ? data.divisions.find((d) => d.code === dv.code)
-    : (data.division && data.division.code === dv.code ? data.division : null);
-  const level = div && div.levels.find((l) => l.levelCode === state.levelCode);
+  let level = liveLevel;
+  if (!level) {
+    const data = await getBracket(state.gid, dv.code);
+    if (req !== bracketReq) return;
+    if (!data) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
+    const div = data.divisions ? data.divisions.find((d) => d.code === dv.code)
+      : (data.division && data.division.code === dv.code ? data.division : null);
+    level = div && div.levels.find((l) => l.levelCode === state.levelCode);
+  }
   if (req !== bracketReq) return;
   if (!level) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
   body.classList.remove('hidden'); empty.classList.add('hidden');
@@ -1267,15 +1285,84 @@ function renderDb() {
       c.dataset.k = k;
       c.onclick = () => {
         state.dbFilter = k;
+        state.dbLevel = 'all';
         $$('#dbFilters .chip').forEach((x) => x.classList.toggle('on', x.dataset.k === k));
+        renderDbLevels();
         renderDbList();
       };
       filters.appendChild(c);
     });
     filters.dataset.ready = '1';
   }
+  renderDbLevels();
   renderDbList();
 }
+
+/** 종별 코드 → 이름 */
+function divisionName(code) {
+  for (const t of DATA.tournaments) {
+    const dv = (t.divisions || []).find((d) => d.code === code);
+    if (dv) return dv.name;
+  }
+  return '';
+}
+
+/** 체급 정렬용 숫자 (-45kg → 45, +90kg → 1090) */
+function levelOrder(lv) {
+  const m = /^([+-]?)(\d+)/.exec(lv || '');
+  if (!m) return 9999;
+  return (m[1] === '+' ? 1000 : 0) + parseInt(m[2], 10);
+}
+
+/** 선택한 종별에 실제로 선수가 있는 체급 목록 */
+function levelsOfDivision(code) {
+  const cnt = {};
+  Object.keys(DATA.players).forEach((i) => {
+    const p = DATA.players[i];
+    if (!p || !p.n || !p.lv || p.tg !== code) return;
+    cnt[p.lv] = (cnt[p.lv] || 0) + 1;
+  });
+  return Object.keys(cnt)
+    .sort((a, b) => levelOrder(a) - levelOrder(b) || a.localeCompare(b))
+    .map((lv) => [lv, cnt[lv]]);
+}
+
+/** 체급 선택 칩 — 종별을 고를 때만 보인다(전체 종별은 통합 랭킹) */
+function renderDbLevels() {
+  const bar = $('#dbLevels');
+  if (!bar) return;
+  const isDiv = state.dbFilter !== 'all' && state.dbFilter !== 'memo';
+  bar.innerHTML = '';
+  if (!isDiv) { bar.classList.add('hidden'); state.dbLevel = 'all'; return; }
+  bar.classList.remove('hidden');
+  const lvls = levelsOfDivision(state.dbFilter);
+  const total = lvls.reduce((s, [, n]) => s + n, 0);
+  if (!lvls.some(([lv]) => lv === state.dbLevel)) state.dbLevel = 'all';
+  const opts = [['all', `전체 체급 ${total}`], ...lvls.map(([lv, n]) => [lv, `${lv} ${n}`])];
+  opts.forEach(([k, label]) => {
+    const c = el('button', 'chip lv' + (state.dbLevel === k ? ' on' : ''), label);
+    c.dataset.k = k;
+    c.onclick = () => {
+      state.dbLevel = k;
+      $$('#dbLevels .chip').forEach((x) => x.classList.toggle('on', x.dataset.k === k));
+      renderDbList();
+    };
+    bar.appendChild(c);
+  });
+}
+
+/** 랭킹 점수 — 수집기가 넣어 둔 rk(전국 엘리트 입상·보정 승률·경기량).
+    없으면(실시간으로 새로 들어온 선수 등) 보정 승률·경기량으로만 매긴다. */
+function fallbackRank(p) {
+  const games = ((p && p.w) || 0) + ((p && p.l) || 0);
+  const vol = 1 - Math.exp(-games / 14);
+  const sample = 0.5 + 0.5 * Math.min(1, games / 6);
+  return Math.round(100 * (0.42 * smoothedRate(p) + 0.18 * vol) * sample * 10) / 10;
+}
+const rankScoreOf = (p) => (p && p.rk != null ? p.rk : fallbackRank(p));
+const byRank = (x, y) => rankScoreOf(DATA.players[y]) - rankScoreOf(DATA.players[x])
+  || (((DATA.players[y].w || 0) + (DATA.players[y].l || 0)) - ((DATA.players[x].w || 0) + (DATA.players[x].l || 0)))
+  || String(DATA.players[x].n || '').localeCompare(String(DATA.players[y].n || ''));
 
 function memoOf(idx) {
   try { return JSON.parse(localStorage.getItem('judo.memo.' + idx) || 'null'); } catch (e) { return null; }
@@ -1287,30 +1374,47 @@ function renderDbList() {
   $('#dbDetail').classList.add('hidden');
   list.classList.remove('hidden');
   list.innerHTML = '';
-  let ids;
+  let ids = [];
+  let ranked = false;
   const q = state.dbQuery.trim().toLowerCase();
+  const isDiv = state.dbFilter !== 'all' && state.dbFilter !== 'memo';
+  const lvSel = isDiv ? state.dbLevel : 'all';
   if (state.dbFilter === 'memo') {
     ids = Object.keys(localStorage)
       .filter((k) => k.startsWith('judo.memo.'))
       .map((k) => k.slice(10))
       .filter((i) => DATA.players[i]);
-  } else {
-    const divFilter = state.dbFilter !== 'all' && state.dbFilter !== 'memo' ? state.dbFilter : null;
+  } else if (q) {
+    // 검색은 Top 20 제한 없이 전체 DB에서 찾는다(종별·체급 필터는 무시)
     ids = Object.keys(DATA.players).filter((i) => {
       const p = DATA.players[i];
       if (!p || !p.n) return false;
-      if (divFilter && p.tg !== divFilter) return false;
-      if (q) {
-        const hay = (p.n + ' ' + (p.t || '') + ' ' + (p.lv || '')).toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+      return (p.n + ' ' + (p.t || '') + ' ' + (p.lv || '')).toLowerCase().includes(q);
+    });
+    ids.sort(byRank);
+    ids = ids.slice(0, 300);
+  } else {
+    ids = Object.keys(DATA.players).filter((i) => {
+      const p = DATA.players[i];
+      if (!p || !p.n) return false;
+      if (isDiv && p.tg !== state.dbFilter) return false;
+      if (isDiv && lvSel !== 'all' && p.lv !== lvSel) return false;
       return true;
     });
-    ids.sort((x, y) => {
-      const a = DATA.players[x], b = DATA.players[y];
-      return (b.det ? 1 : 0) - (a.det ? 1 : 0) || (b.rate || 0) - (a.rate || 0);
-    });
-    ids = ids.slice(0, 60);
+    ids.sort(byRank);
+    ids = ids.slice(0, 20);        // 랭킹 Top 20
+    ranked = ids.length > 0;
+  }
+  // 목록 머리 — 무엇을 어떤 순서로 보여주는지
+  if (state.dbFilter !== 'memo') {
+    const head = el('div', 'db-rank-head');
+    if (q) {
+      head.innerHTML = `검색 결과 <b>${ids.length}</b>명 <span class="hint">전체 DB · 랭킹점수 순</span>`;
+    } else {
+      const label = isDiv ? `${divisionName(state.dbFilter) || ''} ${lvSel !== 'all' ? '· ' + lvSel : '· 전체 체급'}` : '전체 종별';
+      head.innerHTML = `랭킹 <b>Top ${ids.length}</b> <span class="hint">${esc(label)} · 전국 엘리트 입상 + 보정 승률 + 경기량</span>`;
+    }
+    list.appendChild(head);
   }
   if (!ids.length) {
     list.appendChild(el('p', 'none-txt', state.dbFilter === 'memo'
@@ -1318,16 +1422,19 @@ function renderDbList() {
       : '조건에 맞는 선수가 없습니다.'));
     return;
   }
-  ids.forEach((idx) => {
+  ids.forEach((idx, i) => {
     const p = DATA.players[idx];
     const m = memoOf(idx);
     const row = el('div', 'p-row');
-    row.innerHTML = `<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
+    const rk = i + 1;
+    const rankHtml = ranked ? `<div class="rank${rk <= 3 ? ' r' + rk : ''}">${rk <= 3 ? ['🥇', '🥈', '🥉'][rk - 1] : rk}</div>` : '';
+    const divLabel = isDiv ? (divisionName(state.dbFilter) || p.div || '') : (p.div || '');
+    row.innerHTML = `${rankHtml}<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
       <div class="info"><div class="n">${esc(p.n)} ${m ? '<span style="font-size:10px;color:#f6c445">✎메모</span>' : ''}
       ${m && m.grip ? `<span style="font-size:10px;color:#38bdf8">${m.grip === 'right' ? '우잡기' : '좌잡기'}</span>` : ''}</div>
-      <div class="m">${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
+      <div class="m">${esc([p.t, divLabel, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
       <div class="rec"><div class="r">${p.w == null ? '—' : `${p.w}승${p.l}패`}</div>
-      <div class="s">${p.rate != null ? `승률 ${p.rate}%` : '기록 없음'}</div></div>`;
+      <div class="s">${p.rate != null ? `승률 ${p.rate}%` : '기록 없음'}${ranked ? ` · ${rankScoreOf(p)}점` : ''}</div></div>`;
     row.onclick = () => openPlayer(idx);
     list.appendChild(row);
   });
@@ -1438,6 +1545,283 @@ async function openPlayer(idx, opts = {}) {
   if (!opts.fromPop) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+/* ================================================================ 실시간(Live) 전산망
+   대진표 화면에서 새로고침(⟳)을 누르면, GitHub Actions가 정적 JSON을 올리기를
+   기다리지 않고 스포츠다이어리 유도 전산망의 경기 결과·대진표를 브라우저에서
+   직접 POST로 받아 즉시 대진표와 예상 메달리스트를 다시 계산한다.
+
+   검증(2026-12-02): judo.sportsdiary.co.kr의 JSON 엔드포인트는 HTTPS이고
+   `Access-Control-Allow-Origin: *`(allow-headers: Content-Type)를 돌려주므로
+   CORS 프록시 없이 GitHub Pages에서 직접 호출된다. 공개 프록시(corsproxy.io·
+   codetabs·allorigins)는 POST/프록시 응답이 모두 실패해 폴백으로 쓰지 않는다.
+   직접 호출이 실패하면 정적 JSON 갱신 결과만 반영하고 그 사실을 토스트로 알린다.
+*/
+const SD_HOST = 'https://judo.sportsdiary.co.kr';
+const LIVE = { lastAt: 0, busy: false, ok: false, err: '' };
+
+function hhmm(ms) {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** 전산망 JSON API POST — 8초 타임아웃, 실패는 예외로 */
+async function sdPost(path, body, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs || 8000);
+  try {
+    const res = await fetch(SD_HOST + path, {
+      method: 'POST',
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const txt = await res.text();
+    const arr = JSON.parse(txt);
+    return Array.isArray(arr) ? arr : [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sdMethod(nm) {
+  const r = /\(([^)]+)\)/.exec(nm || '');
+  return r ? r[1] : '';
+}
+function bracketSizeOf(n) { let s = 2; while (s < n) s *= 2; return Math.max(s, 2); }
+function roundOfSize(size, r) { const p = size >> (r - 1); return p <= 2 ? '결승' : `${p}강`; }
+
+/** scripts/sync_sportsdiary.py build_level_bracket()의 브라우저 포트
+    (경기 결과 GGameResultList + 대진 슬롯 GGameSearchList → 체급 대진·메달) */
+function buildLiveLevel(div, lv, games, playerCount, draw) {
+  const size = bracketSizeOf(Math.max(playerCount || 0, draw.length, 2));
+  const rounds = Math.max(1, Math.round(Math.log2(size)));
+  const players = {};
+  draw.forEach((d) => { players[String(d.num)] = { num: d.num, idx: d.idx, name: d.name, team: d.team || '' }; });
+  const matches = [];
+  games.forEach((g) => {
+    const ln = String(g.LPlayerNum || '').trim();
+    const rn = String(g.RPlayerNum || '').trim();
+    [['L', ln], ['R', rn]].forEach(([side, num]) => {
+      if (!num) return;
+      const old = players[num] || {};
+      players[num] = {
+        num: parseInt(num, 10),
+        idx: g[side + 'PlayerIDX'] || old.idx || '',
+        name: g[side + 'PlayerName'] || old.name || '',
+        team: old.team || '',
+      };
+    });
+    const nums = [ln, rn].filter((x) => /^\d+$/.test(x)).map(Number).sort((a, b) => a - b);
+    let rnd = 1;
+    let mindex = 0;
+    if (nums.length === 2) {
+      const s = nums[0] - 101;
+      const t = nums[1] - 101;
+      rnd = rounds;
+      for (let r = 1; r <= rounds; r++) {
+        if (Math.floor(s / Math.pow(2, r)) === Math.floor(t / Math.pow(2, r))) { rnd = r; break; }
+      }
+      mindex = Math.floor(s / Math.pow(2, rnd));
+    }
+    const lres = g.LPlayerResultNm || '';
+    const rres = g.RPlayerResultNm || '';
+    const winner = lres ? 'L' : (rres ? 'R' : null);
+    const side = (s2, num) => ({
+      num: /^\d+$/.test(num) ? parseInt(num, 10) : null,
+      idx: g[s2 + 'PlayerIDX'] || (players[num] || {}).idx || '',
+      name: g[s2 + 'PlayerName'] || (players[num] || {}).name || '',
+      team: (players[num] || {}).team || '',
+      jumsu: g[s2 + 'Jumsu'] != null ? String(g[s2 + 'Jumsu']) : '',
+      result: g[s2 + 'PlayerResultNm'] || '',
+    });
+    matches.push({
+      gameNum: parseInt(g.GameNum || 0, 10) || 0,
+      round: rnd,
+      matchIndex: Math.max(0, mindex),
+      date: (g.GameDay || '').slice(0, 10),
+      left: side('L', ln),
+      right: side('R', rn),
+      winner,
+      method: sdMethod(lres || rres),
+      roundName: roundOfSize(size, rnd),
+    });
+  });
+
+  // 1회전 슬롯 채우기 — 아직 경기가 없는 대진(부전 포함)도 그대로 세운다
+  if (draw.length) {
+    const bySlot = {};
+    matches.forEach((m) => { if (m.round === 1) bySlot[m.matchIndex] = m; });
+    const pairs = {};
+    draw.forEach((d) => {
+      const k = Math.floor((d.num - 101) / 2);
+      if (k < 0) return;
+      if (!pairs[k]) pairs[k] = {};
+      pairs[k][((d.num - 101) % 2 === 0) ? 'L' : 'R'] = d;
+    });
+    Object.keys(pairs).map(Number).sort((a, b) => a - b).forEach((k) => {
+      const sides = pairs[k];
+      if (bySlot[k]) {
+        const m = bySlot[k];
+        ['L', 'R'].forEach((sd) => {
+          const d = sides[sd];
+          if (!d) return;
+          const slot = sd === 'L' ? m.left : m.right;
+          if (!slot.idx) Object.assign(slot, { num: d.num, idx: d.idx, name: d.name, team: d.team || '' });
+        });
+        return;
+      }
+      const L = sides.L || null;
+      const R = sides.R || null;
+      const mk = (d) => (d
+        ? { num: d.num, idx: d.idx, name: d.name, team: d.team || '', jumsu: '', result: '' }
+        : { num: null, idx: '', name: '', team: '' });
+      const bye = !!L !== !!R;
+      matches.push({
+        gameNum: 0, round: 1, matchIndex: k,
+        date: (L || R).day || '',
+        left: mk(L), right: mk(R),
+        winner: bye ? (L ? 'L' : 'R') : null,
+        method: '', roundName: roundOfSize(size, 1),
+        bye: bye ? true : null, draw: true,
+      });
+    });
+    matches.sort((a, b) => (a.round - b.round) || (a.matchIndex - b.matchIndex) || (a.gameNum - b.gameNum));
+  }
+
+  // 메달: 결승 승자 금, 패자 은, 준결승 패자 동2
+  const medals = {};
+  const final = matches.find((m) => m.round === rounds) || null;
+  if (final && final.winner && !final.bye) {
+    const win = final.winner === 'L' ? final.left : final.right;
+    const lose = final.winner === 'L' ? final.right : final.left;
+    medals.gold = { idx: win.idx, name: win.name, num: win.num };
+    medals.silver = { idx: lose.idx, name: lose.name, num: lose.num };
+  }
+  const bronze = [];
+  matches.forEach((m) => {
+    if (m.round === rounds - 1 && m.round >= 1 && m.winner) {
+      const lose = m.winner === 'L' ? m.right : m.left;
+      bronze.push({ idx: lose.idx, name: lose.name, num: lose.num });
+    }
+  });
+  if (bronze.length) medals.bronze = bronze;
+
+  return {
+    levelCode: lv.code, levelName: lv.name,
+    teamGb: div.code, teamGbName: div.name, rglidx: lv.rglidx,
+    playerCount: playerCount, bracketSize: size, rounds: rounds,
+    roundNames: Array.from({ length: rounds }, (_, i) => roundOfSize(size, i + 1)),
+    players: Object.values(players).sort((a, b) => a.num - b.num),
+    matches: matches,
+    medals: medals,
+    completed: !!(final && final.winner && !final.bye),
+    draw: draw.length > 0,
+    drawDay: (draw[0] && draw[0].day) || '',
+    live: true,
+  };
+}
+
+/** 대회·종별·체급 하나를 전산망에서 지금 다시 받아 온다 */
+async function fetchLiveLevel(gid, div, levelCode) {
+  const catalog = await sdPost('/ajax/judo_OS/Management/LevelInfo_sum_NowGame_day.ashx',
+    { SportsGb: 'judo', TeamGb: div.code, GameTitleIDX: String(gid), strGameDay: '' });
+  const cat = catalog.find((x) => String(x.Level) === String(levelCode));
+  if (!cat) throw new Error('전산망 체급 목록에 없음');
+  const sex = cat.Sex || 'Man';
+  const base = { SportsGb: 'judo', GameTitleIDX: String(gid), TeamGb: div.code, Sex: sex,
+    Level: String(levelCode), GroupGameGb: 'sd040001' };
+  const [info, drawL, drawR] = await Promise.all([
+    sdPost('/ajax/judo_os/GGameLevelInfo.ashx', base),
+    sdPost('/ajax/judo_os/GGameSearchList.ashx', { ...base, LeftRightGb: 'sd030001' }),
+    sdPost('/ajax/judo_os/GGameSearchList.ashx', { ...base, LeftRightGb: 'sd030002' }),
+  ]);
+  const meta = info[0] || {};
+  const rglidx = meta.RGameLevelidx || '';
+  // 경기 결과는 RGameLevelidx가 필요하다 — info를 먼저 받은 뒤 다시 부른다
+  const rows = await sdPost('/ajax/judo_os/GGameResultList.ashx', { ...base, RGameLevelidx: String(rglidx) });
+  const played = rows.filter((g) => g.GameNum && String(g.GameNum) !== '0');
+  const draw = [];
+  [drawL, drawR].forEach((arr, i) => {
+    const lr = i === 0 ? 'sd030001' : 'sd030002';
+    arr.forEach((x) => {
+      const num = String(x.PlayerNum || '').trim();
+      if (!/^\d+$/.test(num) || !x.UserName) return;
+      draw.push({
+        num: parseInt(num, 10), idx: x.UserIDX || '', name: x.UserName || '',
+        team: x.SchoolName || '', lr: lr, totRound: x.TotRound || '',
+        day: (x.GameDay || '').slice(0, 10),
+        weightFail: (x.WeightFailYN || '') === 'Y',
+      });
+    });
+  });
+  draw.sort((a, b) => a.num - b.num);
+  const playerCount = parseInt(meta.PlayerCnt || 0, 10) || 0;
+  const level = buildLiveLevel(div, { code: levelCode, name: cat.LevelNm || levelCode, rglidx: rglidx },
+    played, playerCount, draw);
+  level._games = played.length;
+  return level;
+}
+
+/** 현재 보고 있는 대회·종별·체급을 실시간으로 다시 받아 대진표에 반영한다 */
+async function liveRefreshLevel(gid) {
+  const t = DATA.tIndex[gid];
+  if (!t) throw new Error('대회 없음');
+  const dv = t.divisions[state.divisionIdx];
+  if (!dv) throw new Error('종별 없음');
+  const levelCode = state.levelCode;
+  if (!levelCode) throw new Error('체급 없음');
+  const prevKey = `${gid}/${dv.code}/${levelCode}`;
+  const level = await fetchLiveLevel(gid, dv, levelCode);
+  // 선수 DB에 없는 신규 선수는 이름·소속만 등록해 둔다(상세는 없음 → 예측은 기본값으로 안전 처리)
+  let added = 0;
+  (level.players || []).forEach((p) => {
+    if (!p.idx) return;
+    if (!DATA.players[p.idx]) {
+      DATA.players[p.idx] = { n: p.name, t: p.team || '', det: 0, live: 1 };
+      added += 1;
+    } else if (!DATA.players[p.idx].t && p.team) {
+      DATA.players[p.idx].t = p.team;
+    }
+  });
+  if (added) computeNameCounts();
+
+  DATA.liveLevels[prevKey] = level;
+  DATA.liveAt[prevKey] = Date.now();
+  // 대회 색인(체급 정보 줄·대진표 분기)도 실시간 값으로 맞춘다
+  const lvMeta = dv.levels.find((l) => l.code === levelCode);
+  const gameN = level.matches.filter((m) => m.gameNum).length;
+  if (lvMeta) {
+    lvMeta.players = level.playerCount || lvMeta.players;
+    lvMeta.matches = gameN;
+    lvMeta.slots = level.matches.length;
+    lvMeta.draw = !!level.draw;
+    lvMeta.day = level.drawDay || lvMeta.day;
+    lvMeta.completed = !!level.completed;
+    lvMeta.live = 1;
+    // 체급 드롭다운 라벨(참가·경기 수)도 실시간 값으로 바꾼다
+    const opt = Array.from(document.querySelectorAll('#selLevel option')).find((o) => o.value === levelCode);
+    if (opt) {
+      const tail = gameN ? `·${gameN}경기` : (level.draw ? '·대진 편성' : '');
+      opt.textContent = `${level.levelName} (${level.playerCount}명${tail})`;
+    }
+  }
+  LIVE.lastAt = Date.now();
+  LIVE.ok = true;
+  LIVE.err = '';
+  if (DATA.meta) {
+    const when = (DATA.meta.updatedAt || '').replace('T', ' ').slice(0, 16);
+    $('#syncline').textContent =
+      `전산망 동기화 ${when} · 대회 ${DATA.meta.counts.tournaments} · 경기 ${DATA.meta.counts.matches.toLocaleString()}` +
+      ` · 실시간 확인 ${hhmm(LIVE.lastAt)}`;
+  }
+  return { level: level, games: gameN, players: level.players.length, newPlayers: added,
+    completed: !!level.completed };
+}
+
 /* ---------------------------------------------------------------- wiring */
 /** 선수 DB 상세 닫기 — 상세가 히스토리 항목이면 뒤로가기로 닫는다 */
 function closeDbDetail(opts = {}) {
@@ -1449,6 +1833,57 @@ function closeDbDetail(opts = {}) {
   renderDbList();
 }
 
+/* 새로고침(⟳): ① GitHub Actions가 올린 정적 JSON을 캐시버스팅으로 다시 읽고
+   ② 대진표를 보고 있으면 그 대회·종별·체급을 전산망에서 실시간으로 다시 받아
+   대진표·예상 메달리스트를 즉시 다시 그린다. */
+let refreshing = false;
+async function refreshEverything() {
+  if (refreshing) return;
+  refreshing = true;
+  const btn = $('#btnRefresh');
+  const t0 = performance.now();
+  btn.classList.add('spinning');
+  btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
+  toast('최신 전산망 확인 중…', 60000);
+  let live = null;
+  let liveErr = '';
+  try {
+    CACHE_BUST = Date.now();
+    await loadCore();
+    DATA.brackets = {};
+    renderQuickRow();
+    if (state.tab === 'bracket' && state.gid && state.levelCode) {
+      try {
+        live = await liveRefreshLevel(state.gid);
+      } catch (e) {
+        liveErr = (e && (e.message || String(e))) || '실시간 조회 실패';
+        LIVE.ok = false;
+        LIVE.err = liveErr;
+      }
+    }
+    if (state.gid) await drawBracket();
+    if (state.tab === 'db') renderDbList();
+    if (state.A && state.B) runMatchup();
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    if (live) {
+      const done = live.completed ? ' · 대회 종료' : '';
+      toast(`전산망 최신 반영 완료 (방금 전) · 경기 ${live.games}건${done} · ${secs}초`, 3200);
+    } else if (liveErr) {
+      toast(`저장 데이터 갱신 완료 · 실시간 조회 실패(${liveErr})`, 4200);
+    } else {
+      toast(`전산망 최신 반영 완료 (방금 전) · ${secs}초`, 2600);
+    }
+  } catch (e) {
+    toast('새로고침 실패 — 잠시 후 다시 시도해 주세요.', 4000);
+  } finally {
+    refreshing = false;
+    btn.classList.remove('spinning');
+    btn.disabled = false;
+    btn.removeAttribute('aria-busy');
+  }
+}
+
 function bind() {
   $$('.tabbtn').forEach((b) => { b.onclick = () => setTab(b.dataset.tab); });
   $('#pickA').onclick = () => openPicker('A');
@@ -1457,18 +1892,7 @@ function bind() {
   $('#pickerOverlay').onclick = (e) => { if (e.target.id === 'pickerOverlay') closePicker(); };
   $('#pickerInput').addEventListener('input', (e) => renderPickerResults(e.target.value));
   $('#dbSearch').addEventListener('input', (e) => { state.dbQuery = e.target.value; renderDbList(); });
-  $('#btnRefresh').onclick = async () => {
-    toast('전산망 데이터를 다시 불러옵니다…');
-    try {
-      localStorage.removeItem('judo.cacheAt');
-      await loadCore();
-      DATA.brackets = {};
-      toast('새로고침 완료');
-      renderQuickRow();
-      if (state.gid) drawBracket();
-      runMatchup();
-    } catch (e) { toast('새로고침 실패 — 잠시 후 다시 시도해 주세요.'); }
-  };
+  $('#btnRefresh').onclick = () => refreshEverything();
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closePicker();
   });

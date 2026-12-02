@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -563,7 +564,7 @@ def write_tournament(data: dict) -> None:
 
 
 def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
-                only: set[str] | None = None) -> dict:
+                only: set[str] | None = None, level_workers: int = 1) -> dict:
     now = datetime.now(KST)
     tournaments: dict[str, dict] = {}
     for year in (now.year, now.year - 1):
@@ -599,7 +600,7 @@ def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
             except Exception as e:  # noqa: BLE001
                 print(f"  ! {gid} {div_name} 목록 실패 {e}", flush=True)
                 catalog = []
-            for cat in catalog:
+            def collect_one(cat, div_code=div_code, div=div):
                 level = {"code": cat["Level"], "name": cat["LevelNm"]}
                 sex = cat.get("Sex") or "Man"
                 try:
@@ -607,7 +608,7 @@ def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
                 except Exception:  # noqa: BLE001
                     info = None
                 if not info:
-                    continue
+                    return None
                 level.update(rglidx=info.get("RGameLevelidx"), playerCount=int(info.get("PlayerCnt") or 0),
                              gameType=info.get("GameType"))
                 try:
@@ -621,8 +622,17 @@ def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
                     print(f"  ! {gid} {level['name']} 대진표 실패 {e}", flush=True)
                     draw = []
                 if not games and not level["playerCount"] and not draw:
+                    return None
+                return build_level_bracket(gid, div, level, games, level["playerCount"], draw)
+
+            if level_workers > 1 and len(catalog) > 1:
+                with ThreadPoolExecutor(max_workers=level_workers) as ex:
+                    brackets = list(ex.map(collect_one, catalog))
+            else:
+                brackets = [collect_one(cat) for cat in catalog]
+            for bracket in brackets:
+                if not bracket:
                     continue
-                bracket = build_level_bracket(gid, div, level, games, level["playerCount"], draw)
                 div["levels"].append(bracket)
                 for m in bracket["matches"]:
                     if m["date"] and m["date"] > last_day:
@@ -668,7 +678,9 @@ def gather_players(collected: dict[str, dict], featured: str | None) -> tuple[di
         elif cur.get("level") != lv["levelName"] and not cur.get("levels"):
             cur["levels"] = sorted({cur.get("level") or "", lv["levelName"]} - {""})
 
-    for gid, d in collected.items():
+    # 종별·체급 라벨은 '가장 최근에 출전한 대회' 기준 — 대회 ID가 큰 것부터 본다.
+    # (load 순서가 오래된 대회부터인 경우에도 표시가 과거 종별로 고정되지 않게)
+    for gid, d in sorted(collected.items(), key=lambda kv: -int(kv[0]) if str(kv[0]).isdigit() else 0):
         for div in d["divisions"]:
             for lv in div["levels"]:
                 for m in lv["matches"]:
@@ -757,6 +769,97 @@ def build_h2h(collected: dict[str, dict]) -> dict:
     for v in pairs.values():
         v.sort(key=lambda x: x["date"], reverse=True)
     return pairs
+
+
+# ------------------------------------------------------------- 랭킹 점수(선수 DB Top 20)
+# 1승 0패(승률 100%)가 1등으로 올라오지 않도록,
+#   전국 엘리트 대회 입상 점수(최근성 가중) 40% + 보정 승률 42% + 경기량 18%
+# 에 1~5경기 표본 페널티를 곱해 0~100점으로 만든다. 계산식은 app.js의
+# formScore()/smoothedRate()와 같은 규칙을 쓴다.
+MEDAL_W = {"금메달": 3, "은메달": 2, "동메달": 1}
+ELITE_NOT_NATIONAL = re.compile(r"생활체육|동호인|시장배|시장기|교육감|구청장|군수|KATA|테스트")
+ELITE_TITLE = re.compile(r"전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기"
+                         r"|전국체육고등학교|전국소년체육대회|전국체육대회")
+ELITE_FINALS_ONLY = re.compile(r"전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기")
+ELITE_QUALIFIER = re.compile(r"선발전|평가대회")
+
+
+def is_elite_name(nm: str | None) -> bool:
+    """전국 엘리트 본선 대회인가 (시·도 회장기·광역시 체육대회·선발전·생활체육 제외)."""
+    if not nm:
+        return False
+    if ELITE_NOT_NATIONAL.search(nm):
+        return False
+    if ELITE_QUALIFIER.search(nm):
+        return bool(ELITE_FINALS_ONLY.search(nm))
+    return bool(ELITE_TITLE.search(nm))
+
+
+def _recency(date_str: str) -> float:
+    if not date_str:
+        return 0.3
+    try:
+        d = datetime.fromisoformat(date_str[:10]).date()
+    except Exception:  # noqa: BLE001
+        return 0.3
+    days = (datetime.now(KST).date() - d).days
+    if days <= 180:
+        return 1.0
+    if days <= 365:
+        return 0.8
+    if days <= 730:
+        return 0.55
+    return 0.3
+
+
+def elite_form(detail: dict | None, tmeta: dict[str, dict], tname: dict[str, dict]) -> float:
+    """상세 파일의 입상 이력 → 전국 엘리트 대회만 0~1 점수 (app.js formScore().norm)."""
+    if not detail:
+        return 0.0
+    pts = 0.0
+    for m in detail.get("med") or []:
+        w = MEDAL_W.get(m.get("r"))
+        if not w:
+            continue
+        t = tmeta.get(str(m.get("g"))) if m.get("g") else tname.get(m.get("n") or "")
+        if not t or not is_elite_name(t.get("name")):
+            continue
+        if re.search(r"생활체육|동호인", (m.get("d") or "") + " " + (m.get("n") or "")):
+            continue
+        date = t.get("lastGameDay") or (f"{m.get('y')}-07-01" if m.get("y") else "")
+        pts += w * _recency(date)
+    for a in detail.get("ach") or []:
+        if a.get("r") in MEDAL_W or not re.search(r"8강|16강", a.get("r") or ""):
+            continue
+        t = tname.get(a.get("n") or "")
+        if not t or not is_elite_name(t.get("name")):
+            continue
+        pts += 0.15 * _recency(t.get("lastGameDay") or (f"{a.get('y')}-07-01" if a.get("y") else ""))
+    return 1 - math.exp(-pts / 4) if pts > 0 else 0.0
+
+
+def rank_score(entry: dict, form: float) -> float:
+    w, l = entry.get("w"), entry.get("l")
+    games = (w or 0) + (l or 0)
+    rate = ((w + 2) / (w + l + 6)) if (w is not None and l is not None) else 0.25
+    vol = 1 - math.exp(-games / 14)
+    sample = 0.5 + 0.5 * min(1.0, games / 6)   # 1~5경기 표본은 하위 배치
+    return round(100 * (0.40 * form + 0.42 * rate + 0.18 * vol) * sample, 1)
+
+
+def attach_rank_scores(index: dict[str, dict], tmeta: dict[str, dict],
+                       tname: dict[str, dict]) -> None:
+    det_dir = os.path.join(DATA, "player")
+    for idx, e in index.items():
+        detail = None
+        path = os.path.join(det_dir, f"{idx}.json")
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    detail = json.load(f)
+            except Exception:  # noqa: BLE001
+                detail = None
+        e["rk"] = rank_score(e, elite_form(detail, tmeta, tname))
 
 
 def medal_counts(medals):
@@ -920,9 +1023,44 @@ def fill_details(index: dict, tname: dict, h2h: dict, wm: dict, budget_s: int = 
     return written[0]
 
 
+def quick_targets(days: int) -> set[str]:
+    """--quick 대상: 최근 `days`일 안에 경기가 있었던 대회 + meta.featured.
+
+    진행 중인 대회(와 방금 끝난 대회)만 다시 받아 30분 주기 실행을 가볍게 유지한다.
+    """
+    out: set[str] = set()
+    now = datetime.now(KST)
+    cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%d")
+    path = os.path.join(DATA, "tournaments.json")
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for t in json.load(f):
+                    if (t.get("lastGameDay") or "") >= cutoff:
+                        out.add(str(t["id"]))
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! tournaments.json 읽기 실패 {e}", flush=True)
+    mpath = os.path.join(DATA, "meta.json")
+    if os.path.exists(mpath):
+        try:
+            with open(mpath, encoding="utf-8") as f:
+                feat = json.load(f).get("featured")
+            if feat:
+                out.add(str(feat))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="오래된 대회까지 다시 수집")
+    ap.add_argument("--quick", action="store_true",
+                    help="진행 중·최근 대회만 빠르게 증분 수집(30분 주기 실행용). 선수 상세 갱신은 생략")
+    ap.add_argument("--quick-days", type=int, default=7,
+                    help="--quick 대상: 최근 N일 안에 경기가 있었던 대회")
+    ap.add_argument("--level-workers", type=int, default=1,
+                    help="한 대회의 체급(대진·결과)을 동시에 받는 수(빠른 모드에서 크게)")
     ap.add_argument("--no-player-stats", action="store_true", help="선수 상세 수집 생략(빠른 갱신)")
     ap.add_argument("--players", type=int, default=0, help="선수 상세 수집 최대 인원(0=전체)")
     ap.add_argument("--skip-collect", action="store_true", help="대회 수집을 건너뛰고 저장된 JSON으로 선수만 갱신")
@@ -949,6 +1087,16 @@ def main():
     args = ap.parse_args()
 
     global CACHE_TTL_FLOOR
+    if args.quick:
+        args.no_player_stats = True
+        args.fill_details = False
+        args.refresh_days = args.quick_days
+        qonly = quick_targets(args.quick_days)
+        if not qonly:
+            print("[i] --quick: 진행 중인 대회가 없습니다 — 건너뜁니다", flush=True)
+            return
+        args.only = ",".join(sorted(qonly, key=lambda x: -int(x) if x.isdigit() else 0))
+        print(f"[i] --quick 대상 대회: {args.only}", flush=True)
     if args.details_only:
         args.skip_collect = True
         args.no_player_stats = True
@@ -975,7 +1123,8 @@ def main():
                 if d:
                     collected[d["id"]] = d
     else:
-        collected = collect_all(refresh_recent_days=args.refresh_days, skip_old=not args.full, only=only)
+        collected = collect_all(refresh_recent_days=args.refresh_days, skip_old=not args.full, only=only,
+                                level_workers=max(1, args.level_workers))
     # 일부 대회만 수집했어도 색인은 전체 대회 기준으로 다시 만든다.
     if only:
         mdir = os.path.join(DATA, "matches")
@@ -1074,7 +1223,11 @@ def main():
             # 이름은 프로필(상세 파일)을 우선한다. 대회 명단의 이름은 오기·동명이인
             # 매칭 오류가 있어(같은 PlayerIDX에 다른 이름) 프로필을 덮어쓰지 않는다.
             keep["n"] = keep.get("n") or base.get("name")
+            # 종별·체급 라벨은 가장 최근에 출전한 대회 기준으로 맞춘다.
+            # (초등부 선수가 중학부 대회에 섞여 들어간 뒤 승급한 경우 tg만 옛 값으로 남아
+            #  선수 DB에서 종별 필터와 표시가 어긋나던 문제 — 2026-12-02)
             keep["div"] = base.get("division") or keep.get("div")
+            keep["tg"] = base.get("teamGb") or keep.get("tg")
             keep["lv"] = base.get("level") or keep.get("lv")
             index[idx] = keep
         else:
@@ -1123,6 +1276,12 @@ def main():
                                 "div": "남자중학부", "lv": None, "tg": "21001", "det": 0}
             except Exception as e:  # noqa: BLE001
                 print(f"  ! 고정 선수 {fixed} 실패 {e}", flush=True)
+
+    # 선수 DB 랭킹 점수 — 전국 엘리트 입상(상세 파일) + 보정 승률 + 경기량
+    tmeta = {t["id"]: {"name": t["name"], "lastGameDay": t.get("lastGameDay")} for t in tindex}
+    tname_map = {t["name"]: {"name": t["name"], "lastGameDay": t.get("lastGameDay")}
+                 for t in tindex}
+    attach_rank_scores(index, tmeta, tname_map)
 
     meta = {
         "updatedAt": datetime.now(KST).isoformat(timespec="seconds"),
