@@ -473,7 +473,12 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
     #  · 자리표시자(불참자·미정)만 끼고 치른 결승은 실제 경기가 아니다 — 메달을 확정하지 않는다.
     #  · 이 체급에서 실제로 치른 경기가 하나도 없으면(대진만 편성) 아직 메달이 없다.
     medals = {}
-    final = next((m for m in matches if m["round"] == rounds), None)
+    finals = [m for m in matches if m["round"] == rounds and not m.get("bye")]
+    # 경기 전 자리표시자 기록과 실제 경기 기록이 같은 슬롯에 함께 있는 경우 → 실제 경기를 결승으로
+    final = (next((m for m in finals if _real_match(m)), None)
+             or next((m for m in finals
+                      if not (_placeholder_side(m.get("left")) or _placeholder_side(m.get("right")))), None)
+             or (finals[0] if finals else None))
     played = any(_real_match(m) for m in matches)
     if final and final["winner"] and not final.get("bye"):
         if _placeholder_side(final.get("left")) or _placeholder_side(final.get("right")):
@@ -487,11 +492,13 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
             if not _placeholder_side(lose_side):
                 medals["silver"] = {"idx": lose_side["idx"], "name": lose_side["name"], "num": lose_side["num"]}
     bronze = []
+    taken = {str((medals.get(k) or {}).get("idx")) for k in ("gold", "silver") if medals.get(k)}
     for m in matches:
         if m["round"] == rounds - 1 and m["round"] >= 1:
             loser = m["right"] if m["winner"] == "L" else m["left"]
-            if m["winner"] and not _placeholder_side(loser):
+            if m["winner"] and not _placeholder_side(loser) and str(loser["idx"]) not in taken:
                 bronze.append({"idx": loser["idx"], "name": loser["name"], "num": loser["num"]})
+                taken.add(str(loser["idx"]))
     if bronze:
         medals["bronze"] = bronze
 
@@ -934,8 +941,111 @@ def elite_player_ids(tindex: list[dict]) -> set[str]:
     return elite
 
 
+# 대한유도회 공인 엘리트 정규 체급 — 생활체육·시·도 대회에서 생긴 비공인 체급은 랭킹에서 제외한다.
+ELITE_LEVELS = {
+    "21001": ["-45kg", "-48kg", "-51kg", "-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "+90kg"],
+    "21002": ["-42kg", "-45kg", "-48kg", "-52kg", "-57kg", "-63kg", "-70kg", "+70kg"],
+    "31001": ["-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "-100kg", "+100kg"],
+    "31002": ["-48kg", "-52kg", "-57kg", "-63kg", "-70kg", "-78kg", "+78kg"],
+    "11001": ["-32kg", "-36kg", "-42kg", "-48kg", "-54kg", "-60kg", "-66kg", "+66kg"],
+    "11002": ["-32kg", "-36kg", "-42kg", "-48kg", "-54kg", "+54kg"],
+    "41001": ["-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "-100kg", "+100kg"],
+    "51001": ["-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "-100kg", "+100kg"],
+    "51003": ["-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "-100kg", "+100kg"],
+    "41002": ["-48kg", "-52kg", "-57kg", "-63kg", "-70kg", "-78kg", "+78kg"],
+    "51002": ["-48kg", "-52kg", "-57kg", "-63kg", "-70kg", "-78kg", "+78kg"],
+    "51004": ["-48kg", "-52kg", "-57kg", "-63kg", "-70kg", "-78kg", "+78kg"],
+    "21011": ["-45kg", "-48kg", "-51kg", "-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "+90kg"],
+    "21012": ["-45kg", "-48kg", "-51kg", "-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "+90kg"],
+    "21013": ["-45kg", "-48kg", "-51kg", "-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "+90kg"],
+    "21014": ["-45kg", "-48kg", "-51kg", "-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "+90kg"],
+    "31011": ["-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "-100kg", "+100kg"],
+    "31012": ["-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "-100kg", "+100kg"],
+    "31013": ["-55kg", "-60kg", "-66kg", "-73kg", "-81kg", "-90kg", "-100kg", "+100kg"],
+    "11015": ["-32kg", "-36kg", "-42kg", "-48kg", "-54kg", "-60kg", "-66kg", "+66kg"],
+    "11016": ["-32kg", "-36kg", "-42kg", "-48kg", "-54kg", "+54kg"],
+}
+
+
+def season_rank_stats(tindex: list[dict], season: int) -> dict[str, dict]:
+    """당해 시즌(season) 전국 엘리트 대회만의 '체급별' 전적·경기 수·입상 점수.
+
+    랭킹은 '그해 전국 엘리트 성적'으로만 매긴다. 2025년 이전 대회와
+    생활체육·시·도 대회(대회명·종별명에 생활체육 포함)는 빠진다.
+    한 선수가 시즌 중 여러 체급에 나갔다면 체급마다 따로 집계해
+    각 체급 랭킹에 독립적으로 오를 수 있게 한다.
+    반환: {playerIdx: {levelName: {w,l,g,pts,seen}}}
+    """
+    stats: dict[str, dict] = {}
+
+    def get(i, lv) -> dict:
+        return stats.setdefault(str(i), {}).setdefault(
+            str(lv), {"w": 0, "l": 0, "g": 0, "pts": 0.0, "seen": 0})
+
+    for t in tindex:
+        try:
+            if int(t.get("year") or 0) != season:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if not is_elite_name(t.get("name")):
+            continue
+        for dv in t.get("divisions") or []:
+            code = dv.get("code")
+            if not code or ELITE_NOT_NATIONAL.search(dv.get("name") or ""):
+                continue
+            path = os.path.join(DATA, "matches", str(t["id"]), f"{code}.json")
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+            except Exception:  # noqa: BLE001
+                continue
+            for lv in (d.get("division") or {}).get("levels") or []:
+                if ELITE_NOT_NATIONAL.search(lv.get("levelName") or ""):
+                    continue
+                allowed = ELITE_LEVELS.get(str(code))
+                if allowed is not None and lv.get("levelName") not in allowed:
+                    continue          # 비공인 체급(-52kg 남중 등)은 랭킹 산출에서 제외
+                lvname = lv.get("levelName")
+                for p in lv.get("players") or []:
+                    if p.get("idx") and not _placeholder_side(p):
+                        get(p["idx"], lvname)["seen"] = 1
+                for m in lv.get("matches") or []:
+                    if not _real_match(m):
+                        continue          # 부전·자리표시자 경기는 전적에 넣지 않는다
+                    win = m.get("left") if m["winner"] == "L" else m.get("right")
+                    lose = m.get("right") if m["winner"] == "L" else m.get("left")
+                    if (win or {}).get("idx"):
+                        st = get(win["idx"], lvname); st["w"] += 1; st["g"] += 1; st["seen"] = 1
+                    if (lose or {}).get("idx"):
+                        st = get(lose["idx"], lvname); st["l"] += 1; st["g"] += 1; st["seen"] = 1
+                medals = lv.get("medals") or {}
+                for key, w in (("gold", 3), ("silver", 2)):
+                    mm = medals.get(key)
+                    if mm and mm.get("idx") and not _placeholder_side(mm):
+                        get(mm["idx"], lvname)["pts"] += w
+                for mm in medals.get("bronze") or []:
+                    if mm.get("idx") and not _placeholder_side(mm):
+                        get(mm["idx"], lvname)["pts"] += 1
+    return stats
+
+
+def season_score(s: dict) -> float:
+    """시즌 랭킹 점수 — 시즌 엘리트 입상 40% + 시즌 보정 승률 42% + 시즌 경기량 18%."""
+    w, l = s.get("w", 0), s.get("l", 0)
+    games = w + l
+    rate = ((w + 2) / (w + l + 6)) if games else 0.25
+    vol = 1 - math.exp(-games / 14)
+    sample = 0.5 + 0.5 * min(1.0, games / 6)
+    form = 1 - math.exp(-s.get("pts", 0.0) / 4) if s.get("pts") else 0.0
+    return round(100 * (0.40 * form + 0.42 * rate + 0.18 * vol) * sample, 1)
+
+
 def attach_rank_scores(index: dict[str, dict], tmeta: dict[str, dict],
-                       tname: dict[str, dict], elite_ids: set[str] | None = None) -> None:
+                       tname: dict[str, dict], elite_ids: set[str] | None = None,
+                       season_stats: dict[str, dict] | None = None) -> None:
     det_dir = os.path.join(DATA, "player")
     for idx, e in index.items():
         detail = None
@@ -946,9 +1056,26 @@ def attach_rank_scores(index: dict[str, dict], tmeta: dict[str, dict],
                     detail = json.load(f)
             except Exception:  # noqa: BLE001
                 detail = None
-        e["rk"] = rank_score(e, elite_form(detail, tmeta, tname))
-        # 생활체육 전적만 있는 선수는 선수 DB 체급별 랭킹 Top 20에서 빠진다
-        if elite_ids is not None:
+        # rk = 당해 시즌(2026) 전국 엘리트 성적 기준 랭킹 점수 (체급별 + 전체 합산)
+        per = (season_stats or {}).get(str(idx)) or {}
+        e["rka"] = rank_score(e, elite_form(detail, tmeta, tname))   # 통산(참고용)
+        lvst = {}
+        for lvname, st in per.items():
+            if st["g"] or st["pts"] or st["seen"]:
+                lvst[lvname] = {"rk": season_score(st), "w": int(st["w"]), "l": int(st["l"]),
+                                "g": int(st["g"])}
+        e["lvst"] = lvst
+        agg = {"w": sum(v["w"] for v in lvst.values()),
+               "l": sum(v["l"] for v in lvst.values()),
+               "g": sum(v["g"] for v in lvst.values()),
+               "pts": sum((per[k] or {}).get("pts", 0) for k in lvst)}
+        e["rk"] = season_score(agg) if lvst else 0.0
+        e["sw"] = agg["w"]
+        e["sl"] = agg["l"]
+        # 당해 시즌 전국 엘리트 출전 기록이 없으면 랭킹 Top 20 후보에서 빠진다
+        if season_stats is not None:
+            e["el"] = 1 if lvst else 0
+        elif elite_ids is not None:
             e["el"] = 1 if str(idx) in elite_ids else 0
 
 
@@ -1186,13 +1313,25 @@ def main():
         tmeta = {str(t["id"]): {"name": t["name"], "lastGameDay": t.get("lastGameDay")} for t in tindex}
         tname_map = {t["name"]: {"name": t["name"], "lastGameDay": t.get("lastGameDay")}
                      for t in tindex}
-        elite_ids = elite_player_ids(tindex)
-        attach_rank_scores(index, tmeta, tname_map, elite_ids=elite_ids)
+        season = max((int(t.get("year") or 0) for t in tindex), default=0)
+        sstats = season_rank_stats(tindex, season)
+        attach_rank_scores(index, tmeta, tname_map, season_stats=sstats)
         with open(os.path.join(DATA, "players.json"), "w", encoding="utf-8") as f:
             json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
-        print(f"[i] --rank-only 완료: players={len(index)} "
-              f"elite={sum(1 for e in index.values() if e.get('el'))} "
-              f"생활체육만={sum(1 for e in index.values() if not e.get('el'))}", flush=True)
+        # meta.json에도 시즌 연도를 남겨 앱이 "2026 시즌 랭킹"으로 표시하게 한다
+        mpath = os.path.join(DATA, "meta.json")
+        if os.path.exists(mpath):
+            try:
+                with open(mpath, encoding="utf-8") as f:
+                    meta = json.load(f)
+                meta["season"] = season
+                with open(mpath, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, ensure_ascii=False, indent=1)
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"[i] --rank-only 완료({season} 시즌): players={len(index)} "
+              f"시즌 엘리트={sum(1 for e in index.values() if e.get('el'))} "
+              f"시즌 기록 없음={sum(1 for e in index.values() if not e.get('el'))}", flush=True)
         return
 
     global CACHE_TTL_FLOOR
@@ -1386,14 +1525,16 @@ def main():
             except Exception as e:  # noqa: BLE001
                 print(f"  ! 고정 선수 {fixed} 실패 {e}", flush=True)
 
-    # 선수 DB 랭킹 점수 — 전국 엘리트 입상(상세 파일) + 보정 승률 + 경기량
+    # 선수 DB 랭킹 점수 — 당해 시즌(2026) 전국 엘리트 입상 + 시즌 승률 + 시즌 경기량
     tmeta = {t["id"]: {"name": t["name"], "lastGameDay": t.get("lastGameDay")} for t in tindex}
     tname_map = {t["name"]: {"name": t["name"], "lastGameDay": t.get("lastGameDay")}
                  for t in tindex}
-    attach_rank_scores(index, tmeta, tname_map, elite_ids=elite_player_ids(tindex))
+    season = max((int(t.get("year") or 0) for t in tindex), default=0)
+    attach_rank_scores(index, tmeta, tname_map, season_stats=season_rank_stats(tindex, season))
 
     meta = {
         "updatedAt": datetime.now(KST).isoformat(timespec="seconds"),
+        "season": season,
         "source": "스포츠다이어리 유도 전산망 (judo.sportsdiary.co.kr)",
         "featured": featured,
         "featuredName": collected[featured]["name"] if featured else None,
