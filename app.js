@@ -1041,12 +1041,16 @@ function buildTree(level, opts) {
     const r = clamp(m.round, 1, R);
     const i = clamp(m.matchIndex, 0, slots[r - 1].length - 1);
     if (!slots[r - 1][i]) slots[r - 1][i] = { left: null, right: null, actual: null };
-    // ignoreActual: 결과를 무시하고 '대회 전 모델 예측'을 다시 돌리기 위한 모드
+    // ignoreActual: 결과를 무시하고 '대회 전 모델 예측'을 다시 돌리기 위한 모드.
+    // 이때는 1회전 참가자만 배치하고, 이후 라운드는 예측 승자가 올라가게 둔다.
+    // (실제 결승 대진을 그대로 쓰면 '예상 은메달'과 '예상 동메달'이 같은 선수가 되는 모순이 생긴다)
     slots[r - 1][i].actual = ignoreActual ? null : m;
-    slots[r - 1][i].left = m.left.idx || null;
-    slots[r - 1][i].right = m.right.idx || null;
-    slots[r - 1][i].leftName = m.left.name;
-    slots[r - 1][i].rightName = m.right.name;
+    if (!ignoreActual || r === 1) {
+      slots[r - 1][i].left = m.left.idx || null;
+      slots[r - 1][i].right = m.right.idx || null;
+      slots[r - 1][i].leftName = m.left.name;
+      slots[r - 1][i].rightName = m.right.name;
+    }
   }
   // 결과 전파 + 예측
   for (let r = 1; r <= R; r++) {

@@ -1,8 +1,8 @@
 /* 유도 승자예측 — service worker
    셸/에셋은 캐시 우선, 데이터 JSON은 네트워크 우선(동기화 결과가 바로 보이게). */
-const VERSION = 'judo-predictor-v10';
+const VERSION = 'judo-predictor-v11';
 const SHELL = [
-  './', './index.html', './app.css?v=10', './app.js?v=10', './manifest.json',
+  './', './index.html', './app.css?v=11', './app.js?v=11', './manifest.json',
   './icons/icon-192.png', './icons/icon-512.png', './icons/favicon.svg',
   './data/meta.json', './data/tournaments.json', './data/players.json',
 ];
