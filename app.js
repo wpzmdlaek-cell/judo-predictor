@@ -907,6 +907,7 @@ function renderBracket(level) {
   const wrap = $('#bracket');
   wrap.innerHTML = '';
   const R = level.rounds;
+  BRACKET_COLS = [];
   for (let r = 1; r <= R; r++) {
     const arr = slots[r - 1];
     const shown = arr.map((s, i) => ({ s, i })).filter(({ s }) => s.actual || s.left || s.right);
@@ -948,10 +949,15 @@ function renderBracket(level) {
         const who = s.pred.p >= 0.5 ? s.left : s.right;
         predBadge = `<span class="pred live">예측 ${esc(pName(who) || '')} ${pw}%</span>`;
       }
+      // 양쪽 선수가 다 있는 경기만 1:1 분석으로 열린다 — 그 카드에만 유도 표시를 붙인다
+      const canOpen = !!(s.left && s.right);
+      const tapHint = canOpen ? '<span class="tap-hint">1:1 분석 ›</span>' : '';
+      const footHTML = (predBadge || tapHint) ? `<div class="mfoot">${predBadge}${tapHint}</div>` : '';
 
       card.innerHTML = rowHTML(s.left, m ? m.left.name : '', 'L') + rowHTML(s.right, m ? m.right.name : '', 'R') +
-        (predBadge ? `<div class="mfoot">${predBadge}</div>` : '');
+        footHTML;
       if (s.left && s.right) {
+        card.title = '누르면 1:1 상세 분석';
         card.onclick = async () => {
           state.A = s.left; state.B = s.right;
           refreshPickCard('A'); refreshPickCard('B');
@@ -962,8 +968,75 @@ function renderBracket(level) {
       col.appendChild(card);
     });
     wrap.appendChild(col);
+    BRACKET_COLS.push({ el: col, r });
   }
   renderMedals(level, slots);
+  renderRoundNav(level);
+}
+
+/* ---------- 라운드 빠른 이동 바 · 좌우 가장자리 페이드 ---------- */
+let BRACKET_COLS = [];
+let bracketEdgeBound = false;
+
+function renderRoundNav(level) {
+  const nav = $('#roundNav');
+  if (!nav) return;
+  nav.innerHTML = '';
+  BRACKET_COLS.forEach(({ el: col, r }, i) => {
+    const b = el('button', 'round-pill', esc(level.roundNames[r - 1] || `${r}회전`));
+    b.type = 'button';
+    b.dataset.r = String(r);
+    b.onclick = () => {
+      col.scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+      BRACKET_COLS.forEach((c, j) => {
+        nav.children[j] && nav.children[j].classList.toggle('on', j === i);
+      });
+    };
+    nav.appendChild(b);
+  });
+  const scroller = $('#bracketScroll');
+  if (scroller) {
+    scroller.onscroll = updateBracketEdges;
+    scroller.scrollLeft = 0;
+  }
+  if (!bracketEdgeBound) {
+    window.addEventListener('resize', updateBracketEdges);
+    bracketEdgeBound = true;
+  }
+  updateBracketEdges();
+}
+
+/** 스크롤 위치로 현재 라운드 하이라이트 + 다음 라운드가 남았는지 페이드·화살표 표시 */
+function updateBracketEdges() {
+  const scroller = $('#bracketScroll');
+  if (!scroller || !BRACKET_COLS.length) return;
+  const left = $('#edgeLeft'), right = $('#edgeRight');
+  const sl = scroller.scrollLeft;
+  const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+  if (left) left.classList.toggle('hidden', sl <= 6);
+  if (right) right.classList.toggle('hidden', maxScroll - sl <= 6);
+
+  const sRect = scroller.getBoundingClientRect();
+  let active = 0;
+  if (maxScroll - sl <= 6) {
+    active = BRACKET_COLS.length - 1;        // 오른쪽 끝: 결승(마지막 라운드)을 가리킨다
+  } else if (sl <= 6) {
+    active = 0;
+  } else {
+    BRACKET_COLS.forEach(({ el: col }, i) => {
+      if (col.getBoundingClientRect().left - sRect.left <= 24) active = i;
+    });
+  }
+  const nav = $('#roundNav');
+  if (!nav) return;
+  Array.from(nav.children).forEach((p, i) => {
+    p.classList.toggle('on', i === active);
+    if (i === active) {
+      const pl = p.offsetLeft, pr = pl + p.offsetWidth;
+      if (pl - 8 < nav.scrollLeft) nav.scrollLeft = Math.max(0, pl - 8);
+      else if (pr + 8 > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = pr + 8 - nav.clientWidth;
+    }
+  });
 }
 
 function renderMedals(level, slots) {
