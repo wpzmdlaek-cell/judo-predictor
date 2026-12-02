@@ -1685,12 +1685,13 @@ function renderDbList() {
     const rowL = lvRow ? (lvRow.l || 0) : (p.sl || 0);
     const rowScore = lvRow ? lvRow.rk : (isRecreationalDivision(state.dbFilter) ? allScoreOf(p) : rankScoreOf(p));
     const rankHtml = ranked ? `<div class="rank${rk <= 3 ? ' r' + rk : ''}">${rk <= 3 ? ['🥇', '🥈', '🥉'][rk - 1] : rk}</div>` : '';
-    const divLabel = isDiv ? (divisionName(state.dbFilter) || p.div || '') : (p.div || '');
+    // 종별을 고른 목록에서는 머리말에 종별이 이미 있어 행에서는 생략한다
+    const divLabel = isDiv ? '' : (p.div || '');
     row.innerHTML = `${rankHtml}<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
       <div class="info"><div class="n">${esc(p.n)} ${m ? '<span style="font-size:10px;color:#f6c445">✎메모</span>' : ''}
       ${m && m.grip ? `<span style="font-size:10px;color:#38bdf8">${m.grip === 'right' ? '우잡기' : '좌잡기'}</span>` : ''}</div>
       <div class="m">${esc([p.t, divLabel, lvSel !== 'all' ? lvSel : p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</div></div>
-      <div class="rec"><div class="r">${ranked ? `${seasonYear()} ${rowW}승${rowL}패` : (p.w == null ? '—' : `${p.w}승${p.l}패`)}</div>
+      <div class="rec"><div class="r">${ranked ? `${rowW}승${rowL}패` : (p.w == null ? '—' : `${p.w}승${p.l}패`)}</div>
       <div class="s">${ranked ? ((rowW + rowL) ? `승률 ${Math.round(rowW * 100 / (rowW + rowL))}%` : '시즌 전적 없음') + ` · ${rowScore}점`
         : (p.rate != null ? `승률 ${p.rate}%` : '기록 없음')}</div></div>`;
     row.onclick = () => openPlayer(idx);
