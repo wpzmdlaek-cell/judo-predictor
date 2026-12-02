@@ -199,6 +199,50 @@ function strength(p) {
 }
 
 const MEDAL_W = { '금메달': 3, '은메달': 2, '동메달': 1 };
+
+/* ---------------------------------------------------------------- 전국 엘리트 대회 판별
+   최근 입상 점수는 '대한유도회 전국 엘리트 대회'만 반영한다.
+   수집 범위(DATA.tIndex)에는 시·도 회장기·광역시 체육대회·선발전처럼 이름에 '회장기'·
+   '체육대회'가 들어 수집 필터를 통과한 지역 대회가 섞여 있다. 이를 그대로 점수에 넣으면
+   생활체육·시도 메달이 많은 선수가 전국 엘리트 성적보다 과대평가된다(김성현 50518 사례).
+   전국 본선 대회명만 남기고, 선발전·평가대회는 본선 이름을 함께 가진 경우만 인정. */
+const ELITE_NOT_NATIONAL = /생활체육|동호인|시장배|시장기|교육감|구청장|군수|KATA|테스트/;
+const ELITE_TITLE = /전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기|전국체육고등학교|전국소년체육대회|전국체육대회/;
+const ELITE_FINALS_ONLY = /전국유도대회|연맹전|전국청소년유도선수권|문화체육관광부장관기/;
+const ELITE_QUALIFIER = /선발전|평가대회/;
+
+/** 전국 엘리트 대회인가 (시·도 대회·선발전·생활체육 제외) */
+function isEliteTournament(t) {
+  if (!t) return false;
+  const nm = t.name || '';
+  if (ELITE_NOT_NATIONAL.test(nm)) return false;
+  if (ELITE_QUALIFIER.test(nm)) return ELITE_FINALS_ONLY.test(nm);
+  return ELITE_TITLE.test(nm);
+}
+
+/* ach(대회 성적)에는 대회 ID가 없어 대회명으로 찾는다. tIndex가 갱신되면 다시 만든다. */
+let ELITE_MAP = null;
+function eliteTournamentByName(name) {
+  const n = DATA.tIndex ? Object.keys(DATA.tIndex).length : 0;
+  if (!ELITE_MAP || ELITE_MAP.n !== n) {
+    const map = {};
+    for (const id in DATA.tIndex) {
+      const t = DATA.tIndex[id];
+      if (t && isEliteTournament(t)) map[t.name] = t;
+    }
+    ELITE_MAP = { n, map };
+  }
+  return (name && ELITE_MAP.map[name]) || null;
+}
+
+/** 입상 기록이 최근 입상 점수에 반영되는지 — 반영되면 그 대회, 아니면 null */
+function eliteTournamentOf(item) {
+  if (!item) return null;
+  const t = item.g ? (DATA.tIndex || {})[item.g] : eliteTournamentByName(item.n);
+  if (!t || !isEliteTournament(t)) return null;
+  if (/생활체육|동호인/.test((item.d || '') + ' ' + (item.n || ''))) return null;
+  return t;
+}
 function recency(dateStr, now = Date.now()) {
   if (!dateStr) return 0.3;
   const t = Date.parse(dateStr + 'T00:00:00+09:00');
@@ -210,23 +254,27 @@ function recency(dateStr, now = Date.now()) {
   return 0.3;
 }
 
-/** 최근 입상 점수 — 입상이 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다) */
+/** 최근 입상 점수 — 전국 엘리트 대회 입상만 반영, 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다) */
 function formScore(detail) {
-  let pts = 0, n = 0, gold = 0, silver = 0, bronze = 0;
+  let pts = 0, n = 0, gold = 0, silver = 0, bronze = 0, dropped = 0;
   for (const m of ((detail && detail.med) || [])) {
     const w = MEDAL_W[m.r];
     if (!w) continue;
-    const t = DATA.tIndex[m.g];
-    const date = (t && t.lastGameDay) || (m.y ? `${m.y}-07-01` : '');
+    const t = eliteTournamentOf(m);
+    if (!t) { dropped += 1; continue; }   // 생활체육·시도 대회·미수집 대회는 점수 미반영
+    const date = t.lastGameDay || (m.y ? `${m.y}-07-01` : '');
     pts += w * recency(date);
     n += 1;
     if (w === 3) gold += 1; else if (w === 2) silver += 1; else bronze += 1;
   }
-  // 8강·16강 성적은 소폭 가산(연도만 있으므로 그 해 중간을 기준일로 본다)
+  // 8강·16강 성적은 소폭 가산(전국 엘리트 대회만, 대회 마지막 경기일 기준)
   for (const a of ((detail && detail.ach) || [])) {
-    if (!MEDAL_W[a.r] && /8강|16강/.test(a.r || '')) pts += 0.15 * recency(a.y ? `${a.y}-07-01` : '');
+    if (MEDAL_W[a.r] || !/8강|16강/.test(a.r || '')) continue;
+    const t = eliteTournamentOf(a);
+    if (!t) continue;
+    pts += 0.15 * recency(t.lastGameDay || (a.y ? `${a.y}-07-01` : ''));
   }
-  return { norm: pts > 0 ? 1 - Math.exp(-pts / 4) : 0, pts, medals: n, gold, silver, bronze };
+  return { norm: pts > 0 ? 1 - Math.exp(-pts / 4) : 0, pts, medals: n, gold, silver, bronze, dropped };
 }
 
 function shidoRate(p) {
@@ -268,8 +316,9 @@ function predict(aIdx, bIdx, aDetail, bDetail) {
     key: 'form', label: '최근 입상 점수', w: 0.28,
     a: af.norm, b: bf.norm,
     muted: !(aKnown && bKnown) || !(af.medals || bf.medals),
-    note: `금3·은2·동1점 × 최근성 · A ${af.medals}건${af.medals ? `(${fmtMedals(af)})` : ''} / ` +
-      `B ${bf.medals}건${bf.medals ? `(${fmtMedals(bf)})` : ''}`,
+    note: `금3·은2·동1점 × 최근성(전국 엘리트) · A ${af.medals}건${af.medals ? `(${fmtMedals(af)})` : ''} / ` +
+      `B ${bf.medals}건${bf.medals ? `(${fmtMedals(bf)})` : ''}` +
+      (af.dropped + bf.dropped ? ` · 생활체육·시도 ${af.dropped + bf.dropped}건은 미반영` : ''),
   });
   // 2) 통산 전적 — 무기록은 기본 25%에서 출발
   comp.push({
@@ -613,9 +662,12 @@ function renderRecent(side, detail, p) {
   }
   rows.forEach((a) => {
     const cls = a.r === '금메달' ? 'r-gold' : a.r === '은메달' ? 'r-silver' : a.r === '동메달' ? 'r-bronze' : '';
-    box.appendChild(el('div', 'rec-item',
+    // 전국 엘리트 대회가 아닌 기록(생활체육·시도·미수집)은 점수에 안 들어간다는 것을 흐림+배지로 표시
+    const counted = !!eliteTournamentOf(a);
+    box.appendChild(el('div', 'rec-item' + (counted ? '' : ' off'),
       `<span class="y">${esc(a.y || '')}</span> <span class="r ${cls}">${esc(a.r || '')}</span> ` +
-      `${esc(a.l || '')}<br><span style="color:#7d8fa9">${esc(shortT(a.n, 26))}</span>`));
+      `${esc(a.l || '')}${counted ? '' : '<span class="tag-off">점수 미반영</span>'}` +
+      `<br><span style="color:#7d8fa9">${esc(shortT(a.n, 26))}</span>`));
   });
 }
 

@@ -108,6 +108,7 @@ CASES = [
     ('44065', '22871', '뒤집어도 같은 방향(<45%)', lambda x: x < 0.45),
     ('48928', '28398', '동급 강자 KIM YEGOR(95승24패) vs 이규연(104승30패) → 접전(35~65%)', lambda x: 0.35 < x < 0.65),
     ('48928', '44065', '중학 -55kg 최강 vs 이유찬 → 최강 우세(>60%)', lambda x: x > 0.60),
+    ('50518', '43391', '김성현(생활체육 8건 제외·전국 1건) vs 박준현(전국 4건) → 박준현 우세(<40%)', lambda x: x < 0.40),
 ]
 
 if __name__ == '__main__':
@@ -119,6 +120,15 @@ if __name__ == '__main__':
     allok = True
     for a, b, d, chk in CASES:
         allok = show(ctx, a, b, d, chk) and allok
+    # 최근 입상 점수는 전국 엘리트 대회만 반영 — 생활체육 다수 선수가 과대평가되지 않는지
+    fm = run(ctx, '50518', '43391')
+    chk = (fm['a']['form']['medals'] == 1 and fm['b']['form']['medals'] == 4
+           and fm['a']['form']['dropped'] >= 8 and fm['a']['form']['norm'] < fm['b']['form']['norm'])
+    allok = allok and chk
+    print('')
+    print(f"■ 전국 엘리트 한정: 김성현 {fm['a']['form']['medals']}건(제외 {fm['a']['form']['dropped']}) vs "
+          f"박준현 {fm['b']['form']['medals']}건(제외 {fm['b']['form']['dropped']}) → "
+          f"{'OK' if chk else '*** FAIL ***'}")
     r1, r2 = run(ctx, '44065', '22871'), run(ctx, '22871', '44065')
     sym = abs(r1['pA'] + r2['pA'] - 1) < 0.03
     allok = allok and sym
