@@ -26,6 +26,7 @@ const state = {
   dbQuery: '',
   dbFilter: 'all',
   dbOpen: null,
+  modal: null,       // 열려 있는 시트/상세 — {type:'picker',side} | {type:'dbdetail',idx}
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -394,14 +395,129 @@ function predictPA(aIdx, bIdx) {
 }
 
 /* ---------------------------------------------------------------- tab switching */
-function setTab(name) {
+function setTabUI(name) {
   state.tab = name;
   $$('.tabbtn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   $$('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
+}
+
+function showTab(name) {
+  setTabUI(name);
   window.scrollTo({ top: 0, behavior: 'smooth' });
   if (name === 'bracket') renderBracketTab();
   if (name === 'db') renderDb();
 }
+
+function setTab(name, opts = {}) {
+  if (name === state.tab) return;                 // 같은 탭 재클릭은 히스토리에 쌓지 않는다
+  if (!opts.silent) saveCurrentEntry();           // 떠나는 화면의 스크롤 위치를 그 항목에 저장
+  if (state.modal) { closeModalUI(); state.modal = null; }
+  showTab(name);
+  if (!opts.silent) pushHistory({ by: 0 });
+}
+
+/* ---------------------------------------------------------------- history (모바일 뒤로가기)
+   폰의 뒤로가기(백키)가 앱 창을 닫아 버리지 않고 직전 화면으로 돌아가도록,
+   탭 전환·대진표→1:1 이동·선수 시트/상세 열기를 브라우저 히스토리 항목으로 쌓는다.
+   popstate로 복원하는 동안에는 HISTORY.restoring으로 같은 상태를 다시 push하지 않는다. */
+const HISTORY = { restoring: false };
+let popReq = 0;
+
+function bracketScrollLeft() {
+  const s = $('#bracketScroll');
+  return s ? Math.round(s.scrollLeft) : 0;
+}
+
+function currentSnapshot(overrides) {
+  return Object.assign({
+    jp: 1,
+    tab: state.tab,
+    A: state.A || null,
+    B: state.B || null,
+    gid: state.gid || null,
+    divisionIdx: state.divisionIdx | 0,
+    levelCode: state.levelCode || null,
+    modal: state.modal ? { ...state.modal } : null,
+    bx: state.tab === 'bracket' ? bracketScrollLeft() : 0,
+    by: Math.round(window.scrollY || 0),
+  }, overrides || {});
+}
+
+/** 지금 화면의 스크롤 위치를 현재 히스토리 항목에 다시 기록한다(떠나기 직전 호출) */
+function saveCurrentEntry() {
+  if (HISTORY.restoring || !history.state || !history.state.jp) return;
+  history.replaceState(currentSnapshot(), '');
+}
+
+function pushHistory(overrides) {
+  if (HISTORY.restoring) return;
+  history.pushState(currentSnapshot(overrides), '');
+}
+
+/** 열려 있는 시트/상세를 히스토리 건드리지 않고 닫기만 한다 */
+function closeModalUI() {
+  $('#pickerOverlay').classList.add('hidden');
+  const det = $('#dbDetail');
+  if (det && !det.classList.contains('hidden')) {
+    det.classList.add('hidden');
+    $('#dbList').classList.remove('hidden');
+    renderDbList();
+  }
+}
+
+/** popstate로 도착한 히스토리 항목의 화면 상태를 그대로 복원한다 */
+async function applySnapshot(st, req) {
+  const wantModal = st.modal || null;
+  if (!wantModal || wantModal.type !== 'picker') $('#pickerOverlay').classList.add('hidden');
+
+  setTabUI(st.tab || 'matchup');
+  state.A = st.A || null;
+  state.B = st.B || null;
+  refreshPickCard('A');
+  refreshPickCard('B');
+  if (st.gid && DATA.tIndex[st.gid]) state.gid = st.gid;
+  if (typeof st.divisionIdx === 'number') state.divisionIdx = st.divisionIdx;
+  if (st.levelCode) state.levelCode = st.levelCode;
+  state.modal = wantModal;
+
+  if (state.tab === 'bracket') {
+    renderBracketTab();
+    if (req !== popReq) return;
+    await bracketDrawPromise;
+    if (req !== popReq) return;
+  } else if (state.tab === 'db') {
+    renderDb();
+    if (wantModal && wantModal.type === 'dbdetail') {
+      await openPlayer(wantModal.idx, { fromPop: true });
+      if (req !== popReq) return;
+    }
+  } else {
+    await runMatchup();
+    if (req !== popReq) return;
+  }
+
+  if (state.tab === 'bracket') {
+    // 대진표는 라운드 컬럼을 다시 그리면서 scrollLeft를 0으로 리셋한다 — 렌더 후 보던 위치로 되돌린다
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    if (req !== popReq) return;
+    const s = $('#bracketScroll');
+    if (s) s.scrollLeft = Math.max(0, st.bx || 0);
+    updateBracketEdges();
+  }
+  window.scrollTo(0, Math.max(0, st.by || 0));
+
+  if (wantModal && wantModal.type === 'picker') showPickerUI(wantModal.side);
+}
+
+window.addEventListener('popstate', (e) => {
+  const st = e.state;
+  if (!st || !st.jp) return;
+  const req = ++popReq;
+  HISTORY.restoring = true;
+  applySnapshot(st, req)
+    .catch(() => {})
+    .finally(() => { if (req === popReq) HISTORY.restoring = false; });
+});
 
 /* ---------------------------------------------------------------- matchup UI */
 /* ---------------------------------------------------------------- quick picks */
@@ -495,7 +611,7 @@ function refreshPickCard(side) {
   btn.classList.remove('empty');
 }
 
-function assignPlayer(side, idx) {
+function assignPlayer(side, idx, opts = {}) {
   if (!idx) return;
   if (side === 'A') state.A = idx; else state.B = idx;
   if (state.A && state.B && state.A === state.B) {
@@ -505,6 +621,9 @@ function assignPlayer(side, idx) {
   pushRecent(idx);
   refreshPickCard('A'); refreshPickCard('B');
   runMatchup();
+  if (HISTORY.restoring) return;
+  if (opts.history === 'replace') history.replaceState(currentSnapshot(), '');
+  else if (opts.history !== 'none' && state.tab === 'matchup') pushHistory();
 }
 
 /* 1:1 매치업도 계산이 끝난 뒤 늦게 도착한 이전 결과가 화면을 덮어쓰지 않게 요청 토큰을 쓴다 */
@@ -672,7 +791,7 @@ function renderRecent(side, detail, p) {
 }
 
 /* picker sheet */
-function openPicker(side) {
+function showPickerUI(side) {
   state.pickSide = side;
   $('#pickerTitle').textContent = side === 'A' ? '선수 A 선택' : '선수 B 선택';
   $('#pickerInput').value = '';
@@ -681,7 +800,22 @@ function openPicker(side) {
   $('#pickerOverlay').classList.remove('hidden');
   setTimeout(() => $('#pickerInput').focus(), 60);
 }
-function closePicker() { $('#pickerOverlay').classList.add('hidden'); }
+
+function openPicker(side) {
+  if (state.modal && state.modal.type === 'picker') return;
+  showPickerUI(side);
+  state.modal = { type: 'picker', side };
+  pushHistory();
+}
+
+/** 시트 닫기 — 열린 항목이 히스토리에 있으면 back으로 닫아 항목이 남지 않게 한다 */
+function closePicker(opts = {}) {
+  if (state.modal && state.modal.type !== 'picker') return;
+  const onModalEntry = !!(history.state && history.state.modal && history.state.modal.type === 'picker');
+  if (!opts.fromPop && onModalEntry) { history.back(); return; }
+  $('#pickerOverlay').classList.add('hidden');
+  state.modal = null;
+}
 
 function renderPickerResults(q) {
   const box = $('#pickerResults');
@@ -703,7 +837,14 @@ function renderPickerResults(q) {
       `<span class="nm">${esc(p.n)}</span>` +
       `<span class="mt">${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</span>` +
       `<span class="rr">${p.w == null ? '기록없음' : `${p.w}승${p.l}`}</span>`);
-    b.onclick = () => { closePicker(); assignPlayer(state.pickSide, idx); };
+    b.onclick = () => {
+      const side = state.pickSide;
+      const onModalEntry = !!(history.state && history.state.modal && history.state.modal.type === 'picker');
+      $('#pickerOverlay').classList.add('hidden');
+      state.modal = null;
+      // 시트를 연 히스토리 항목을 결과 화면으로 바꿔치기한다(뒤로가기 = 시트 열기 전 상태)
+      assignPlayer(side, idx, { history: onModalEntry ? 'replace' : 'push' });
+    };
     box.appendChild(b);
   });
 }
@@ -720,7 +861,12 @@ function renderBracketTab() {
       tsel.appendChild(o);
     });
     tsel.value = DATA.meta.featured || (withGames[0] && withGames[0].id);
-    tsel.onchange = () => { state.gid = tsel.value; state.divisionIdx = 0; fillDivisions(); };
+    tsel.onchange = () => {
+      saveCurrentEntry();
+      state.gid = tsel.value; state.divisionIdx = 0;
+      fillDivisions();
+      pushHistory({ bx: 0, by: Math.round(window.scrollY) });
+    };
   }
   if (!state.gid) {
     state.gid = DATA.meta.featured || (DATA.tournaments.find((t) => t.gameCount) || {}).id;
@@ -742,7 +888,12 @@ function fillDivisions() {
   });
   state.divisionIdx = Math.min(state.divisionIdx, t.divisions.length - 1);
   dsel.value = String(state.divisionIdx);
-  dsel.onchange = () => { state.divisionIdx = Number(dsel.value); fillLevels(); };
+  dsel.onchange = () => {
+    saveCurrentEntry();
+    state.divisionIdx = Number(dsel.value);
+    fillLevels();
+    pushHistory({ bx: 0, by: Math.round(window.scrollY) });
+  };
   fillLevels();
 }
 
@@ -769,7 +920,12 @@ function fillLevels() {
     state.levelCode = pref && pref.code;
     if (state.levelCode) lsel.value = state.levelCode;
   }
-  lsel.onchange = () => { state.levelCode = lsel.value; drawBracket(); };
+  lsel.onchange = () => {
+    saveCurrentEntry();
+    state.levelCode = lsel.value;
+    drawBracket();
+    pushHistory({ bx: 0, by: Math.round(window.scrollY) });
+  };
   drawBracket();
 }
 
@@ -785,8 +941,10 @@ async function openBracket(gid, levelCode) {
   renderBracketTab();
 }
 
-/* 대진표 전환 시 비동기 로딩이 겹쳐 이전 요청이 뒤늦게 덮어쓰는 것을 막는 요청 토큰 */
+/** 대진표 전환 시 비동기 로딩이 겹쳐 이전 요청이 뒤늦게 덮어쓰는 것을 막는 요청 토큰 */
 let bracketReq = 0;
+/* 히스토리 복원(뒤로가기)이 대진표 렌더링이 끝난 뒤 스크롤을 맞출 수 있게 현재 그리기 작업을 노출한다 */
+let bracketDrawPromise = Promise.resolve();
 
 function levelPlayerIdxs(level) {
   const set = new Set();
@@ -807,7 +965,12 @@ async function preloadLevelDetails(level) {
   return idxs.length;
 }
 
-async function drawBracket() {
+function drawBracket() {
+  bracketDrawPromise = drawBracketNow().catch(() => {});
+  return bracketDrawPromise;
+}
+
+async function drawBracketNow() {
   const req = ++bracketReq;
   const t = DATA.tIndex[state.gid];
   const body = $('#bracketBody'), empty = $('#bracketEmpty');
@@ -959,9 +1122,12 @@ function renderBracket(level) {
       if (s.left && s.right) {
         card.title = '누르면 1:1 상세 분석';
         card.onclick = async () => {
+          // 보던 대진표(대회·종별·체급·가로/세로 스크롤)를 이전 항목에 저장해 두고 1:1로 이동
+          saveCurrentEntry();
           state.A = s.left; state.B = s.right;
           refreshPickCard('A'); refreshPickCard('B');
-          setTab('matchup');
+          showTab('matchup');
+          pushHistory({ by: 0 });
           await runMatchup();
         };
       }
@@ -1167,9 +1333,14 @@ function renderDbList() {
   });
 }
 
-async function openPlayer(idx) {
+async function openPlayer(idx, opts = {}) {
   const box = $('#dbDetail');
   const list = $('#dbList');
+  if (!opts.fromPop) {
+    saveCurrentEntry();                       // 목록 스크롤 위치를 이전 항목에 저장
+    state.modal = { type: 'dbdetail', idx };
+    pushHistory({ by: 0 });                   // 상세는 항상 맨 위부터 보여준다
+  }
   list.classList.add('hidden');
   box.classList.remove('hidden');
   const p = DATA.players[idx] || {};
@@ -1179,7 +1350,7 @@ async function openPlayer(idx) {
 
   const back = el('button', 'btn sec', '← 목록');
   back.style.width = 'fit-content';
-  back.onclick = () => { box.classList.add('hidden'); list.classList.remove('hidden'); renderDbList(); };
+  back.onclick = () => closeDbDetail();
   box.appendChild(back);
 
   const head = el('div', 'card detail-head');
@@ -1264,10 +1435,20 @@ async function openPlayer(idx) {
     setTimeout(() => s.classList.add('hidden'), 1500);
     toast('메모를 저장했습니다.');
   };
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (!opts.fromPop) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 /* ---------------------------------------------------------------- wiring */
+/** 선수 DB 상세 닫기 — 상세가 히스토리 항목이면 뒤로가기로 닫는다 */
+function closeDbDetail(opts = {}) {
+  const onModalEntry = !!(history.state && history.state.modal && history.state.modal.type === 'dbdetail');
+  if (!opts.fromPop && onModalEntry) { history.back(); return; }
+  state.modal = null;
+  $('#dbDetail').classList.add('hidden');
+  $('#dbList').classList.remove('hidden');
+  renderDbList();
+}
+
 function bind() {
   $$('.tabbtn').forEach((b) => { b.onclick = () => setTab(b.dataset.tab); });
   $('#pickA').onclick = () => openPicker('A');
@@ -1294,6 +1475,7 @@ function bind() {
 }
 
 async function init() {
+  try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (e) { /* 무시 */ }
   bind();
   try {
     await loadCore();
@@ -1310,6 +1492,8 @@ async function init() {
   state.B = null;
   refreshPickCard('A');
   refreshPickCard('B');
+  // 초기 화면 상태를 히스토리 첫 항목으로 기록 — 이후 전환은 pushState로 쌓인다
+  history.replaceState(currentSnapshot(), '');
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
