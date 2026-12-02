@@ -21,7 +21,7 @@ data/meta.json                   동기화 시각, 현재 대회(featured), 건�
 data/tournaments.json            대회 색인 (종별·체급·경기 수)
 data/players.json                선수 색인(2,300여 명): 전적·입상 수·주특기·승리방식
 data/player/{PlayerIDX}.json     선수 상세: 기술별 득실점·입상 이력·맞대결
-data/matches/{GameTitleIDX}.json 대회별 대진표·경기 결과(라운드·슬롯·결과)
+data/matches/{GameTitleIDX}/{TeamGb}.json  대회·종별 대진표·경기 결과(라운드·슬롯·결과)
 scripts/sync_sportsdiary.py      수집기
 ```
 
@@ -32,7 +32,9 @@ scripts/sync_sportsdiary.py      수집기
 | 대회 목록 | `POST /M_Player/Ajax/analysis-Search-MatchTitle.asp` |
 | 종별·체급 | `POST /ajax/judo_OS/Management/LevelInfo_sum_NowGame_day.ashx` |
 | 체급 정보(참가인원·RGameLevelidx) | `POST /ajax/judo_os/GGameLevelInfo.ashx` |
-| 대진표·경기결과 | `POST /ajax/judo_os/GGameResultList.ashx` |
+| 대회 종별 목록 | `POST /ajax/judo_OS/management/DirTeamNowGame.ashx` |
+| 대진표 슬롯(경기 전 포함) | `POST /ajax/judo_os/GGameSearchList.ashx` (`LeftRightGb` 좌/우) |
+| 경기결과 | `POST /ajax/judo_os/GGameResultList.ashx` |
 | 선수 프로필(출생·소속) | `POST /M_Player/Ajax/analysis-match-result.asp` |
 | 통산 전적 | `POST /M_Player/Ajax/analysis-match-result-total.asp` |
 | 대회별 성적 | `POST /M_Player/Ajax/analysis-match-result-gameresult.asp` |
@@ -41,7 +43,17 @@ scripts/sync_sportsdiary.py      수집기
 | 경기 기술 로그 | `POST /M_Player/Ajax/record-film-DetailScore-Sch.asp` |
 
 선수 ID는 16진 문자열로 인코딩해 보냅니다(`hexidx`).
-**동명이인 구분은 반드시 `PlayerIDX`(=UserIDX)로** 합니다 — 도개중 이유찬 `44065` / 도개고 이유찬 `22871`.
+**동명이인 구분은 반드시 `PlayerIDX`(=UserIDX)로** 합니다(같은 이름의 선수가 여럿일 수 있음).
+동명이인 안내는 선수 카드에 `출생연도`로 표시합니다.
+
+## 수집 범위
+
+- **종별**: 대회에 등록된 모든 종별(남/여 초등부·중학부·고등부·대학부·일반부, 학년별·생활체육 구분 포함)을
+  `DirTeamNowGame.ashx`에서 받아 그대로 수집합니다.
+- **대진표**: `GGameSearchList.ashx`가 경기 시작 전에도 1회전 슬롯(PlayerNum 101~)에 선수를 배치해 두므로,
+  아직 경기가 없는 체급도 대진표가 그대로 표시됩니다. 결과가 들어오면 `GGameResultList.ashx` 기록을 같은 슬롯에 덮어씁니다.
+- **분할 저장**: 대회 하나가 커져서 `data/matches/{대회ID}/{종별코드}.json`으로 쪼개 저장합니다.
+  앱은 선택한 종별 파일만 내려받습니다(예: `data/matches/529/21001.json`).
 
 ## 예측 모델 (화면에 근거를 그대로 노출)
 
@@ -65,7 +77,7 @@ scripts/sync_sportsdiary.py      수집기
 
 - 2025~2026 **전국 규모 엘리트 대회**(생활체육·시도 단위 제외) 46개, 경기 19,000여 건
 - 종별: 남자중학부 · 남자고등부 (체급 전체)
-- 선수 상세(기술·입상·맞대결): 현재 대회 출전자 + 최근 120일 입상자 + 도개중 선수
+- 선수 상세(기술·입상·맞대결): 현재 대회 출전자 + 최근 120일 입상자
 
 ## 로컬 실행
 

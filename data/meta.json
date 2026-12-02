@@ -1,19 +1,19 @@
 {
- "updatedAt": "2026-12-02T12:12:40+09:00",
+ "updatedAt": "2026-12-02T14:09:10+09:00",
  "source": "스포츠다이어리 유도 전산망 (judo.sportsdiary.co.kr)",
  "featured": "529",
  "featuredName": "2026 제주컵 전국유도대회",
- "featuredLastDay": "2026-12-02",
+ "featuredLastDay": "2026-12-03",
  "counts": {
   "tournaments": 46,
-  "matches": 19102,
-  "players": 2355,
-  "detailed": 492,
-  "head2headPairs": 17032
+  "matches": 44999,
+  "players": 7507,
+  "detailed": 1725,
+  "head2headPairs": 38823
  },
  "stats": {
-  "req": 2605,
+  "req": 2154,
   "err": 0,
-  "cached": 0
+  "cached": 6468
  }
 }

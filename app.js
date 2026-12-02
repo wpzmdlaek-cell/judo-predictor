@@ -90,15 +90,18 @@ async function getDetail(idx) {
   return p;
 }
 
-async function getBracket(gid) {
-  if (DATA.brackets[gid]) return DATA.brackets[gid];
-  try {
-    const d = await getJSON(`data/matches/${gid}.json`);
-    DATA.brackets[gid] = d;
-    return d;
-  } catch (e) {
-    return null;
+async function getBracket(gid, divCode) {
+  const key = divCode ? `${gid}/${divCode}` : String(gid);
+  if (DATA.brackets[key]) return DATA.brackets[key];
+  let d = null;
+  if (divCode) {
+    try { d = await getJSON(`data/matches/${gid}/${divCode}.json`); } catch (e) { d = null; }
   }
+  if (!d) {
+    try { d = await getJSON(`data/matches/${gid}.json`); } catch (e) { return null; }
+  }
+  DATA.brackets[key] = d;
+  return d;
 }
 
 /* ---------------------------------------------------------------- helpers */
@@ -304,49 +307,64 @@ function setTab(name) {
 }
 
 /* ---------------------------------------------------------------- matchup UI */
+/* ---------------------------------------------------------------- quick picks */
+function recents() {
+  try {
+    return (JSON.parse(localStorage.getItem('judo.recent') || '[]') || [])
+      .filter((i) => DATA.players[i]).slice(0, 5);
+  } catch (e) { return []; }
+}
+function pushRecent(idx) {
+  if (!idx) return;
+  try {
+    const a = recents().filter((x) => x !== idx);
+    a.unshift(idx);
+    localStorage.setItem('judo.recent', JSON.stringify(a.slice(0, 8)));
+  } catch (e) { /* 저장 실패는 무시 */ }
+}
+
 function quickTargets() {
-  const out = [];
+  const feat = DATA.meta && DATA.meta.featured;
+  const top = [];
+  const featIds = new Set();
   for (const idx in DATA.players) {
     const p = DATA.players[idx];
-    if (p && p.t && p.t.includes('도개중')) out.push({ idx, tag: '도개중' });
+    if (!p || !p.n) continue;
+    if (feat && p.det) top.push(idx);
   }
-  out.sort((x, y) => (DATA.players[y.idx].rate || 0) - (DATA.players[x.idx].rate || 0));
-  const feat = DATA.meta && DATA.meta.featured;
-  const add = [];
-  if (feat) {
-    const t = DATA.tIndex[feat];
-    if (t) {
-      for (const dv of t.divisions) for (const lv of dv.levels) {
-        if (lv.name === '-55kg') add.push({ lv, dv });
-      }
-    }
-  }
-  return { dogae: out.slice(0, 3), feat };
+  top.sort((x, y) => (DATA.players[y].rate || 0) - (DATA.players[x].rate || 0));
+  return { recent: recents(), top: top.slice(0, 4), feat };
 }
 
 function renderQuickRow() {
   const row = $('#quickRow');
   row.innerHTML = '';
-  const { dogae } = quickTargets();
-  dogae.forEach((x) => {
-    const p = DATA.players[x.idx];
-    const c = el('button', 'chip', `<span class="dot"></span>${esc(p.n)} <span style="color:#63748f">${esc(p.lv || '')}</span>`);
-    c.onclick = () => assignPlayer(state.pickSide, x.idx);
-    row.appendChild(c);
-  });
-  // 현재 대회 주요 참가자(최근 경기 승자) 3명
-  const feat = DATA.meta && DATA.meta.featured;
+  const { recent, top, feat } = quickTargets();
+  const chip = (idx, prefix) => {
+    const p = DATA.players[idx];
+    const c = el('button', 'chip',
+      `${prefix ? `<span style="color:#63748f">${esc(prefix)}</span> ` : ''}${esc(p.n)} ` +
+      `<span style="color:#63748f">${esc(p.lv || '')}</span>`);
+    c.onclick = () => assignPlayer(!state.A ? 'A' : (!state.B ? 'B' : state.pickSide), idx);
+    return c;
+  };
+  if (recent.length) {
+    recent.forEach((idx) => row.appendChild(chip(idx, '최근')));
+  } else {
+    top.forEach((idx) => row.appendChild(chip(idx, '')));
+  }
+  // 현재 대회 주요 체급 바로가기 (경기·대진이 많은 체급부터)
   if (feat) {
     const t = DATA.tIndex[feat];
     if (t) {
-      const names = [];
+      const levels = [];
       for (const dv of t.divisions) for (const lv of dv.levels) {
-        if (lv.matches > 0 && names.length < 3) {
-          names.push({ dv, lv });
-        }
+        if (lv.matches > 0 || lv.draw) levels.push({ dv, lv });
       }
-      names.forEach(({ lv }) => {
-        const c = el('button', 'chip', `<span class="dot"></span>${esc(lv.name)} 대진표`);
+      levels.sort((a, b) => (b.lv.matches - a.lv.matches) || (b.lv.players - a.lv.players));
+      levels.slice(0, 3).forEach(({ dv, lv }) => {
+        const c = el('button', 'chip',
+          `<span class="dot"></span>${esc(lv.name)} <span style="color:#63748f">${esc(dv.name)}</span>`);
         c.onclick = async () => {
           await openBracket(feat, lv.code);
           setTab('bracket');
@@ -387,6 +405,7 @@ function assignPlayer(side, idx) {
     toast('같은 선수입니다. 상대를 다시 골라 주세요.');
     if (side === 'A') state.A = null; else state.B = null;
   }
+  pushRecent(idx);
   refreshPickCard('A'); refreshPickCard('B');
   runMatchup();
 }
@@ -552,10 +571,10 @@ function renderPickerResults(q) {
   box.innerHTML = '';
   let list = searchPlayers(q, 40);
   if (!q.trim()) {
-    // 기본: 도개중 + 현재 대회 -55kg + 상세 기록 보유 선수
-    const dogae = list.filter((i) => (DATA.players[i].t || '').includes('도개중'));
-    const rest = list.filter((i) => !dogae.includes(i)).slice(0, 18);
-    list = [...dogae, ...rest];
+    // 기본: 최근 검색한 선수 → 상세 기록 보유 선수 순
+    const seen = recents().filter((i) => list.includes(i));
+    const rest = list.filter((i) => !seen.includes(i)).slice(0, 18);
+    list = [...seen, ...rest];
   }
   if (!list.length) {
     box.appendChild(el('p', 'none-txt', '검색 결과가 없습니다. 수집된 대회 출전 선수만 조회됩니다.'));
@@ -566,7 +585,6 @@ function renderPickerResults(q) {
     const b = el('button', 'pk',
       `<span class="nm">${esc(p.n)}</span>` +
       `<span class="mt">${esc([p.t, p.div, p.lv].filter(Boolean).join(' · '))}${esc(nameHint(p))}</span>` +
-      (p.t && p.t.includes('도개중') ? '<span class="tag">도개중</span>' : '') +
       `<span class="rr">${p.w == null ? '기록없음' : `${p.w}승${p.l}`}</span>`);
     b.onclick = () => { closePicker(); assignPlayer(state.pickSide, idx); };
     box.appendChild(b);
@@ -577,7 +595,7 @@ function renderPickerResults(q) {
 function renderBracketTab() {
   const tsel = $('#selTournament');
   if (!tsel.options.length) {
-    const withGames = DATA.tournaments.filter((t) => t.gameCount > 0);
+    const withGames = DATA.tournaments.filter((t) => t.divisions && t.divisions.length);
     withGames.forEach((t) => {
       const o = document.createElement('option');
       o.value = t.id;
@@ -621,15 +639,16 @@ function fillLevels() {
   dv.levels.forEach((lv) => {
     const o = document.createElement('option');
     o.value = lv.code;
-    o.textContent = `${lv.name} (${lv.players}명${lv.matches ? `·${lv.matches}경기` : ''})`;
+    const tail = lv.matches ? `·${lv.matches}경기` : (lv.draw ? '·대진 편성' : '');
+    o.textContent = `${lv.name} (${lv.players}명${tail})`;
     lsel.appendChild(o);
   });
   if (state.levelCode && dv.levels.some((l) => l.code === state.levelCode)) {
     lsel.value = state.levelCode;
   } else {
-    // 기본 체급: -55kg(도개중 이유찬 체급) → 없으면 경기가 가장 많은 체급
+    // 기본 체급: -55kg(경기 있음) → 없으면 경기·대진이 많은 체급
     const pref = dv.levels.find((l) => l.name === '-55kg' && l.matches > 0)
-      || dv.levels.slice().sort((a, b) => b.matches - a.matches)[0];
+      || dv.levels.slice().sort((a, b) => (b.matches - a.matches) || (b.draw ? 1 : 0) - (a.draw ? 1 : 0))[0];
     state.levelCode = pref && pref.code;
     if (state.levelCode) lsel.value = state.levelCode;
   }
@@ -655,19 +674,25 @@ async function drawBracket() {
   if (!t || !state.levelCode) return;
   const dv = t.divisions[state.divisionIdx];
   const lvMeta = dv && dv.levels.find((l) => l.code === state.levelCode);
+  const dayTxt = lvMeta && lvMeta.day ? lvMeta.day.slice(5).replace('-', '.') : '';
   $('#levelInfo').innerHTML = lvMeta
-    ? `<span>참가 <b>${lvMeta.players}</b>명</span><span>경기 <b>${lvMeta.matches}</b>건</span><span>${lvMeta.completed ? '<b style="color:#34d399">대회 종료</b>' : '진행/대기'}</span>`
+    ? `<span>참가 <b>${lvMeta.players}</b>명</span>` +
+      `<span>경기 <b>${lvMeta.matches}</b>건</span>` +
+      (dayTxt ? `<span>경기일 <b>${dayTxt}</b></span>` : '') +
+      `<span>${lvMeta.completed ? '<b style="color:#34d399">대회 종료</b>'
+        : (lvMeta.draw ? (lvMeta.matches ? '진행 중' : '<b style="color:#38bdf8">대진 편성</b>') : '진행/대기')}</span>`
     : '';
 
-  if (!lvMeta || lvMeta.matches === 0) {
+  if (!lvMeta || (lvMeta.matches === 0 && !lvMeta.draw)) {
     body.classList.add('hidden'); empty.classList.remove('hidden');
     $('#bracketEmptyDesc').textContent =
-      `전산망에 이 체급 참가 ${lvMeta ? lvMeta.players : '?'}명이 등록되어 있지만 아직 경기 편성이 올라오지 않았습니다. 경기가 시작되면 자동으로 표시됩니다.`;
+      `전산망에 이 체급 참가 ${lvMeta ? lvMeta.players : '?'}명이 등록되어 있지만 아직 대진표가 올라오지 않았습니다. 편성이 올라오면 자동으로 표시됩니다.`;
     return;
   }
-  const data = await getBracket(state.gid);
+  const data = await getBracket(state.gid, dv.code);
   if (!data) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
-  const div = data.divisions.find((d) => d.code === dv.code);
+  const div = data.divisions ? data.divisions.find((d) => d.code === dv.code)
+    : (data.division && data.division.code === dv.code ? data.division : null);
   const level = div && div.levels.find((l) => l.levelCode === state.levelCode);
   if (!level) { body.classList.add('hidden'); empty.classList.remove('hidden'); return; }
   body.classList.remove('hidden'); empty.classList.add('hidden');
@@ -700,7 +725,11 @@ function buildTree(level) {
       const s = slots[r - 1][i] || { left: null, right: null, actual: null };
       slots[r - 1][i] = s;
       let winnerIdx = null;
-      if (s.actual && s.actual.winner) {
+      if (s.actual && s.actual.bye) {
+        // 대진표상 부전(한 명만 배치) — 그 선수가 다음 라운드로 올라간다
+        winnerIdx = s.actual.winner === 'L' ? s.left : s.right;
+        s.pred = { decided: true, bye: true, p: null };
+      } else if (s.actual && s.actual.winner) {
         winnerIdx = s.actual.winner === 'L' ? s.left : s.right;
         s.pred = { decided: true, actual: true, p: null };
       } else if (s.left && s.right) {
@@ -737,40 +766,42 @@ function renderBracket(level) {
     const shown = arr.map((s, i) => ({ s, i })).filter(({ s }) => s.actual || s.left || s.right);
     if (!shown.length) continue;
     const col = el('div', 'round-col');
-    const done = level.matches.filter((m) => m.round === r && m.winner).length;
-    const byes = arr.length - shown.length;
+    const done = level.matches.filter((m) => m.round === r && m.winner && !m.bye).length;
+    const byeN = arr.filter((x) => x && (x.actual && x.actual.bye || (x.pred && x.pred.bye))).length;
+    const byes = byeN || (arr.length - shown.length);
     col.appendChild(el('div', 'round-head',
       `<span>${esc(level.roundNames[r - 1] || (r + '회전'))}</span>` +
       `<small>${done}/${arr.length}${byes ? ` · 부전 ${byes}` : ''}</small>`));
     shown.forEach(({ s, i }) => {
       const m = s.actual;
-      const isActual = !!m;
+      const isActual = !!m && !m.bye;
       const card = el('div', `match ${isActual ? 'done' : ''}`);
       const nameOf = (idx, fallback) => idx ? (pName(idx) || fallback || idx) : null;
-      const teamOf = (idx) => idx ? (pTeam(idx) || '') : '';
-      const wonL = s.actual ? m.winner === 'L' : (s.winner && s.winner === s.left);
-      const wonR = s.actual ? m.winner === 'R' : (s.winner && s.winner === s.right);
+      const teamOf = (idx, side) => idx ? (pTeam(idx) || (m && m[side] && m[side].team) || '') : '';
+      const wonL = !!(s.winner && s.left && s.winner === s.left);
+      const wonR = !!(s.winner && s.right && s.winner === s.right);
 
       const rowHTML = (idx, fallback, side) => {
         const nm = nameOf(idx, fallback);
         const won = side === 'L' ? wonL : wonR;
-        if (!nm) return `<div class="mrow"><span class="seed">–</span><span class="empty-side">${isActual ? '부전/미정' : '미정'}</span></div>`;
+        if (!nm) return `<div class="mrow"><span class="seed">–</span><span class="empty-side">${isActual ? '부전/미정' : (m && m.bye ? '부전' : '미정')}</span></div>`;
         const sc = m ? (side === 'L' ? m.left.jumsu : m.right.jumsu) : '';
         const res = m ? (side === 'L' ? m.left.result : m.right.result) : '';
         return `<div class="mrow ${won ? 'win' : (isActual && m.winner ? 'lose' : '')}">` +
           `<span class="seed">${m ? (side === 'L' ? m.left.num || '' : m.right.num || '') : ''}</span>` +
           `<span class="nm">${esc(nm)}</span>` +
           `${res ? `<span class="sc">${esc(String(res).replace('승', ''))}</span>` : (sc ? `<span class="sc">${esc(sc)}</span>` : '')}` +
-          `<span class="tm">${esc(teamOf(idx))}</span></div>`;
+          `<span class="tm">${esc(teamOf(idx, side === 'L' ? 'left' : 'right'))}</span></div>`;
       };
 
       let predBadge = '';
-      if (s.pred && s.pred.p != null) {
+      if (s.pred && s.pred.bye) predBadge = '<span class="pred">부전 진출</span>';
+      else if (isActual && m.winner) predBadge = '<span class="pred act">전산망 확정</span>';
+      else if (s.pred && s.pred.p != null) {
         const pw = Math.round(Math.max(s.pred.p, 1 - s.pred.p) * 100);
         const who = s.pred.p >= 0.5 ? s.left : s.right;
         predBadge = `<span class="pred live">예측 ${esc(pName(who) || '')} ${pw}%</span>`;
-      } else if (s.pred && s.pred.bye) predBadge = '<span class="pred">부전 진출</span>';
-      else if (isActual && m.winner) predBadge = '<span class="pred act">전산망 확정</span>';
+      }
 
       card.innerHTML = rowHTML(s.left, m ? m.left.name : '', 'L') + rowHTML(s.right, m ? m.right.name : '', 'R') +
         (predBadge ? `<div class="mfoot">${predBadge}</div>` : '');
@@ -828,10 +859,24 @@ function renderMedals(level, slots) {
 }
 
 /* ---------------------------------------------------------------- player DB */
+function divisionFilters() {
+  const seen = {};
+  DATA.tournaments.forEach((t) => (t.divisions || []).forEach((dv) => {
+    if (dv.code && !seen[dv.code]) seen[dv.code] = dv.name;
+  }));
+  // 주요 종별을 앞에 두고, 나머지(학년별·생활체육 등)는 코드 순
+  const main = ['21001', '21002', '31001', '31002', '11001', '11002', '41001', '41002', '51001', '51002'];
+  return Object.entries(seen).sort((a, b) => {
+    const ia = main.indexOf(a[0]), ib = main.indexOf(b[0]);
+    if (ia !== ib) return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    return a[0].localeCompare(b[0]);
+  });
+}
+
 function renderDb() {
   const filters = $('#dbFilters');
   if (!filters.dataset.ready) {
-    const opts = [['all', '전체'], ['dogae', '도개중'], ['21001', '남자중학부'], ['31001', '남자고등부'], ['memo', '내 메모']];
+    const opts = [['all', '전체'], ...divisionFilters(), ['memo', '내 메모']];
     opts.forEach(([k, label]) => {
       const c = el('button', 'chip' + (state.dbFilter === k ? ' on' : ''), label);
       c.dataset.k = k;
@@ -865,11 +910,11 @@ function renderDbList() {
       .map((k) => k.slice(10))
       .filter((i) => DATA.players[i]);
   } else {
+    const divFilter = state.dbFilter !== 'all' && state.dbFilter !== 'memo' ? state.dbFilter : null;
     ids = Object.keys(DATA.players).filter((i) => {
       const p = DATA.players[i];
       if (!p || !p.n) return false;
-      if (state.dbFilter === 'dogae' && !(p.t || '').includes('도개중')) return false;
-      if ((state.dbFilter === '21001' || state.dbFilter === '31001') && p.tg !== state.dbFilter) return false;
+      if (divFilter && p.tg !== divFilter) return false;
       if (q) {
         const hay = (p.n + ' ' + (p.t || '') + ' ' + (p.lv || '')).toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1019,6 +1064,7 @@ function bind() {
       await loadCore();
       DATA.brackets = {};
       toast('새로고침 완료');
+      renderQuickRow();
       if (state.gid) drawBracket();
       runMatchup();
     } catch (e) { toast('새로고침 실패 — 잠시 후 다시 시도해 주세요.'); }
@@ -1040,15 +1086,11 @@ async function init() {
   renderQuickRow();
   renderBracketTab();
   renderDb();
-  // 기본 매치업: 도개중 상위 2명
-  const dogae = Object.keys(DATA.players)
-    .filter((i) => (DATA.players[i].t || '').includes('도개중') && DATA.players[i].det)
-    .sort((x, y) => (DATA.players[y].rate || 0) - (DATA.players[x].rate || 0));
-  if (dogae.length >= 2) {
-    state.A = dogae[0]; state.B = dogae[1];
-    refreshPickCard('A'); refreshPickCard('B');
-    runMatchup();
-  }
+  // 처음에는 선수 A·B를 비워 두고 사용자가 직접 검색해 고르게 한다
+  state.A = null;
+  state.B = null;
+  refreshPickCard('A');
+  refreshPickCard('B');
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
