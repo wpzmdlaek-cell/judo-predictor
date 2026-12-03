@@ -23,7 +23,7 @@ def build_ctx():
     ctx = quickjs.Context()
     players = json.load(open(os.path.join(ROOT, 'data/players.json'), encoding='utf-8'))
     tours = json.load(open(os.path.join(ROOT, 'data/tournaments.json'), encoding='utf-8'))
-    ctx.eval('var window={scrollTo:function(){}}, localStorage={getItem:function(){return null},setItem:function(){}}, document={querySelector:function(){return null},querySelectorAll:function(){return []},createElement:function(){return {}},addEventListener:function(){}};')
+    ctx.eval('var window={scrollTo:function(){}}, location={hostname:"localhost"}, localStorage={getItem:function(){return null},setItem:function(){}}, document={querySelector:function(){return null},querySelectorAll:function(){return []},createElement:function(){return {}},addEventListener:function(){}};')
     ctx.eval(load_app())
     ctx.set('__players', json.dumps(players, ensure_ascii=False))
     ctx.set('__tours', json.dumps(tours, ensure_ascii=False))
@@ -254,7 +254,7 @@ def check_elite_past(ctx):
     rows = r['rows']
     ok_cnt = len(rows) == 3 and all(x['counted'] and x['past'] for x in rows)
     ok_form = r['form']['medals'] == 3 and r['form']['dropped'] == 0 and r['form']['pts'] > 0
-    ok_rec = r['rec'] == [0.35, 0.65, 1]
+    ok_rec = r['rec'] == [0.2, 0.5, 1]   # v20 최근성(2년 이상 0.2 · 1~2년 0.5 · 1년 이내 1)
     print('')
     print('■ 2024 전국 엘리트 반영 — 김민수[39842]')
     for x in rows:
@@ -348,7 +348,7 @@ CASES = [
     ('43391', '44065', '박준현(47승17패·금5) vs 이유찬(28승20패) → 박준현 우세(>50%)', lambda x: x > 0.50),
     ('22871', '44065', '161승 강자 vs 28승20패 → 강자 우세(>55%)', lambda x: x > 0.55),
     ('44065', '22871', '뒤집어도 같은 방향(<45%)', lambda x: x < 0.45),
-    ('48928', '28398', '동급 강자 KIM YEGOR(95승24패) vs 이규연(104승30패) → 접전(35~65%)', lambda x: 0.35 < x < 0.65),
+    ('48928', '28398', '동급 강자 KIM YEGOR(95승24패·한판68%) vs 이규연(104승30패·한판36%) → KIM YEGOR 우세하되 90% 미만(60~90%)', lambda x: 0.60 < x < 0.90),
     ('48928', '44065', '중학 -55kg 최강 vs 이유찬 → 최강 우세(>60%)', lambda x: x > 0.60),
     ('50518', '43391', '김성현(생활체육 8건 제외·전국 1건) vs 박준현(전국 4건) → 박준현 우세(<40%)', lambda x: x < 0.40),
     ('75311', '50159', '김은빛(1승2패·3경기) vs 이예담(12승9패) → 이예담 65% 이상(김은빛 ≤35%)', lambda x: x <= 0.35),
