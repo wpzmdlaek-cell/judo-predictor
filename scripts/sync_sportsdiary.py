@@ -449,9 +449,10 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
                                    "team": d.get("team") or ""}
     matches = []
     for g in games:
-        ln, rn = g.get("LPlayerNum", ""), g.get("RPlayerNum", "")
+        ln, rn = str(g.get("LPlayerNum") or "").strip(), str(g.get("RPlayerNum") or "").strip()
         for num, side in ((ln, "L"), (rn, "R")):
-            if not num:
+            # 101 미만은 슬롯 번호가 아니라 자리표시자(#0 불참자)다 — 선수 목록에 넣지 않는다
+            if not num.isdigit() or int(num) < 101:
                 continue
             old = players.get(str(num)) or {}
             players[str(num)] = {
@@ -462,27 +463,43 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
             }
         # 라운드: 서버 Round가 부전/기권 경기에서 비어 있어 슬롯 번호로 역산한다.
         # 두 선수의 슬롯이 처음으로 같은 2^r 블록에 들어가는 r이 그 경기의 라운드다.
-        nums = sorted(int(x) for x in (ln, rn) if str(x).isdigit())
+        # v18 — 슬롯 번호는 101부터다. 0(#0 불참자)·101 미만을 그대로 빼면 s=-101이 되어
+        # 라운드 역산이 끝까지 밀리며 결승 자리에 꽂히던 버그(2026 제주컵 529 -73kg R02 G18).
+        nums = sorted(int(x) for x in (ln, rn) if x.isdigit() and int(x) >= 101)
+        try:
+            rnd_of = int(g.get("Round") or 0)   # 서버 회전(1부터). 부전 경기는 대개 비어 있다
+        except (TypeError, ValueError):
+            rnd_of = 0
         if len(nums) == 2:
             s, t = nums[0] - 101, nums[1] - 101
             rnd = next((r for r in range(1, rounds + 1) if s >> r == t >> r), rounds)
             mindex = s >> rnd
+        elif len(nums) == 1:
+            # 한쪽만 실제 선수(#0 불참자 vs #143 최윤) — 남은 시드와 서버 회전으로 제자리를 찾는다
+            rnd = rnd_of if 1 <= rnd_of <= rounds else 1
+            mindex = (nums[0] - 101) >> rnd
         else:
             rnd, mindex = 1, 0
+        mindex = max(0, min(mindex, (size >> rnd) - 1))
         lres = g.get("LPlayerResultNm") or ""
         rres = g.get("RPlayerResultNm") or ""
-        winner = "L" if lres else ("R" if rres else None)
+        # 승은 '승(한판)·승(부전)…'으로만 온다. '패(부전)'·'불참'은 이긴 쪽이 아니다
+        winner = "L" if lres.startswith("승") else ("R" if rres.startswith("승") else None)
+        # 부전·불참·자리표시자가 낀 경기는 실경기가 아니다(양쪽 불참이면 올라갈 사람도 없다)
+        ph_num = any(x.isdigit() and int(x) < 101 for x in (ln, rn))
+        bye_row = bool(ph_num or "부전" in lres or "불참" in lres
+                       or "부전" in rres or "불참" in rres)
         matches.append({
             "gameNum": int(g.get("GameNum") or 0),
             "round": rnd,
-            "matchIndex": max(0, mindex),
+            "matchIndex": mindex,
             "date": (g.get("GameDay") or "")[:10],
-            "left": {"num": int(ln) if str(ln).isdigit() else None,
+            "left": {"num": int(ln) if ln.isdigit() and int(ln) >= 101 else None,
                      "idx": g.get("LPlayerIDX", "") or (players.get(str(ln)) or {}).get("idx", ""),
                      "name": g.get("LPlayerName", "") or (players.get(str(ln)) or {}).get("name", ""),
                      "team": (players.get(str(ln)) or {}).get("team", ""),
                      "jumsu": g.get("LJumsu", ""), "result": lres},
-            "right": {"num": int(rn) if str(rn).isdigit() else None,
+            "right": {"num": int(rn) if rn.isdigit() and int(rn) >= 101 else None,
                       "idx": g.get("RPlayerIDX", "") or (players.get(str(rn)) or {}).get("idx", ""),
                       "name": g.get("RPlayerName", "") or (players.get(str(rn)) or {}).get("name", ""),
                       "team": (players.get(str(rn)) or {}).get("team", ""),
@@ -490,6 +507,7 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
             "winner": winner,
             "method": method_from(lres or rres),
             "roundName": round_of(size, rnd),
+            "bye": True if bye_row else None,
         })
 
     # --- 대진 슬롯 채우기: 1회전 (101,102), (103,104) … 짝 중 아직 경기 기록이 없는 슬롯
