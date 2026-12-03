@@ -979,3 +979,104 @@ select, input { font: inherit; color: inherit; }
   .sr-opp .tm { display: none; }
   .sup-who b { font-size: 16px; }
 }
+
+/* ==========================================================
+   v24 — 다크호스 배지 · 시합 영상 검색 · 우리 학교 모아보기 · 공략 카드 저장
+   ========================================================== */
+/* ⚡ 다크호스 · 복병 — 이름 옆 인라인 배지(과하지 않게) */
+.dh-badge {
+  display: inline-block; margin-left: 3px; vertical-align: 1px;
+  font-size: 10px; line-height: 1; padding: 1px 3px; border-radius: 6px;
+  color: #fcd34d; background: rgba(246, 196, 69, .13);
+  border: 1px solid rgba(246, 196, 69, .42);
+  text-shadow: 0 0 6px rgba(246, 196, 69, .35);
+  cursor: help;
+}
+.match .mrow .dh-badge { font-size: 9px; padding: 0 2px; margin-left: 2px; }
+.sup-who b .dh-badge { font-size: 12px; padding: 2px 4px; }
+.sr-opp .nm .dh-badge { font-size: 9px; }
+.school-row .dh-badge { font-size: 9px; }
+.pick-name .dh-badge { font-size: 12px; }
+
+/* 🎥 시합 영상 검색 — 1:1 선수 카드 아래 · 선수 상세 상단 */
+.pick-video {
+  display: inline-flex; align-items: center; gap: 5px;
+  margin-top: 8px; padding: 4px 9px; border-radius: 8px;
+  font-size: 10.5px; font-weight: 800; letter-spacing: -.01em;
+  color: #fda4af; background: rgba(244, 63, 94, .1);
+  border: 1px solid rgba(244, 63, 94, .32); text-decoration: none;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pick-video:active { background: rgba(244, 63, 94, .2); }
+.video-search {
+  display: flex; align-items: center; gap: 8px;
+  background: linear-gradient(180deg, #1a1420, #131020);
+  border: 1px solid #4a2430; border-radius: 12px;
+  padding: 10px 13px; text-decoration: none;
+  color: #fecdd3; font-size: 12.5px; font-weight: 800;
+}
+.video-search:active { background: #221827; border-color: #6b3342; }
+.video-search s { text-decoration: none; font-size: 10.5px; font-weight: 600; color: #9f7f8a; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 🖼️ 공략 카드 이미지 저장 */
+.sup-actions { margin-top: 11px; }
+.sup-actions .btn { width: 100%; padding: 12px 14px; font-size: 13.5px; border-radius: 12px; }
+.btn.gold {
+  background: linear-gradient(180deg, #fcd34d, #e0a81c); color: #241a04;
+  box-shadow: 0 6px 18px rgba(246, 196, 69, .18);
+}
+.btn.gold:active { filter: brightness(.94); }
+
+/* 🏫 우리 학교 모아보기 */
+.school { padding: 13px 13px 11px; }
+.school .card-h { margin-bottom: 9px; }
+.school-pick input { font-weight: 700; }
+.school-body { margin-top: 9px; }
+.school-note { margin: 0; font-size: 11.5px; line-height: 1.6; color: #8ea1c0; }
+.school-note b { color: #dbeafe; }
+.school-sum {
+  font-size: 12px; color: #b9c7dd; padding: 9px 11px; border-radius: 11px;
+  background: #0d1728; border: 1px solid var(--line); line-height: 1.5;
+}
+.school-sum b { color: #e8eefc; font-size: 13px; }
+.school-sum .school-sum-b {
+  margin-top: 2px; font-size: 11px; font-weight: 800; color: #fcd34d;
+}
+.school-div {
+  margin: 12px 0 5px; font-size: 10.5px; font-weight: 900; letter-spacing: .04em;
+  color: #7dd3fc; text-transform: none;
+}
+.school-div:first-of-type { margin-top: 8px; }
+.school-row {
+  display: grid; grid-template-columns: 46px minmax(0, 1fr) auto;
+  align-items: center; gap: 8px; width: 100%; text-align: left;
+  background: #0e1828; border: 1px solid var(--line); border-radius: 11px;
+  padding: 8px 9px; margin-bottom: 6px; color: inherit;
+}
+.school-row:active { background: #12213a; transform: scale(.995); }
+.school-row .sl-lv {
+  font-size: 10.5px; font-weight: 900; color: #9ad4ff; text-align: center;
+  background: #12283f; border: 1px solid #1f4b6b; border-radius: 7px; padding: 3px 2px;
+  white-space: nowrap; letter-spacing: -.03em;
+}
+.school-row .sl-mid { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.school-row .sl-nm { font-size: 13px; font-weight: 800; color: #e8eefc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.school-row .sl-sub { font-size: 10px; font-weight: 600; color: #7f93b3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.school-row .sl-state {
+  font-size: 9.5px; font-weight: 800; padding: 3px 7px; border-radius: 999px;
+  white-space: nowrap; color: #7dd3fc; background: rgba(56, 189, 248, .12);
+  border: 1px solid rgba(56, 189, 248, .35);
+}
+.sl-state.gold { color: #fcd34d; background: rgba(246, 196, 69, .14); border-color: rgba(246, 196, 69, .45); }
+.sl-state.silver { color: #e2e8f0; background: rgba(203, 213, 225, .12); border-color: rgba(203, 213, 225, .35); }
+.sl-state.bronze { color: #e6a97f; background: rgba(217, 141, 95, .14); border-color: rgba(217, 141, 95, .4); }
+.sl-state.live { color: #86efac; background: rgba(52, 211, 153, .12); border-color: rgba(52, 211, 153, .35); }
+.sl-state.out { color: #94a3b8; background: rgba(148, 163, 184, .1); border-color: rgba(148, 163, 184, .28); }
+.sl-state.wait { color: #a5b4c8; background: rgba(148, 163, 184, .08); border-color: rgba(148, 163, 184, .22); }
+.school-foot { margin: 8px 0 0; font-size: 10px; line-height: 1.55; color: var(--dim); }
+@media (max-width: 359px) {
+  .school-row { grid-template-columns: 40px minmax(0, 1fr) auto; gap: 6px; }
+  .school-row .sl-state { font-size: 9px; padding: 2px 5px; }
+}
+.sup-state.bronze { color: #e6a97f; background: rgba(217, 141, 95, .14); border-color: rgba(217, 141, 95, .4); }

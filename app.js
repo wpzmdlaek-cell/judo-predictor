@@ -34,6 +34,7 @@ const state = {
   asOf: null,       // 위 컨텍스트 중 '대회 전 기준' 예측이 켜져 있으면 같은 객체
   tacSide: 'A',     // 상대 공략법 탭(어느 선수 기준으로 볼지)
   supportIdx: null, // v23 — 대진표 '내 선수 맞춤 필승 서포트'에서 고른 내 선수 idx
+  school: '',       // v24 — 우리 학교 모아보기 검색어(같은 대회 안에서 유지)
   modal: null,       // 열려 있는 시트/상세 — {type:'picker',side} | {type:'dbdetail',idx}
 };
 
@@ -212,7 +213,7 @@ async function getDetail(idx) {
   if (DATA.details[idx]) return DATA.details[idx];
   if (DATA.detailPending[idx]) return DATA.detailPending[idx];
   const p = getJSON(`data/player/${idx}.json`)
-    .then((d) => { DATA.details[idx] = d; return d; })
+    .then((d) => { DATA.details[idx] = d; DATA.detailVer = (DATA.detailVer || 0) + 1; return d; })
     .catch(() => { DATA.details[idx] = null; return null; })
     .finally(() => { delete DATA.detailPending[idx]; });
   DATA.detailPending[idx] = p;
@@ -863,6 +864,64 @@ function predictPA(aIdx, bIdx, asOf) {
   return r.pA;
 }
 
+/* ---------------------------------------------------------------- v24 다크호스 · 복병 경보
+   '최근 폼이 통산보다 확실히 좋아진' 선수를 ⚡로 표시해 방심하지 않게 한다.
+   · 최근 1년: 상세 tours([[gid, 승, 패, 입상코드], …])에서 오늘 기준 365일 안에 열린 대회만 합산
+   · 통산: 상세 rec(전산망 누적 전적)
+   · 후보 조건 — 최근 4경기 이상, 최근 승률 60% 이상, 통산 대비 +15%p 이상,
+     그리고 (최근 1년 입상 있음 또는 통산 대비 +25%p 이상).
+     이렇게 하면 2026 제주컵 참가 1,814명 중 22명(1.2%)만 붙어 대진표가 시끄러워지지 않는다.
+   · 대회 전(as-of) 화면에서도 '요즘 폼'은 오늘 기준으로 본다 — 배지는 현재 위협도 신호다. */
+const DH_MEMO = new WeakMap();
+function darkHorseInfo(detail) {
+  if (!detail || !detail.i) return null;
+  const hit = DH_MEMO.get(detail);
+  if (hit !== undefined) return hit;
+  const out = darkHorseCalc(detail);
+  DH_MEMO.set(detail, out);
+  return out;
+}
+function darkHorseCalc(detail) {
+  const rec = (detail && detail.rec) || null;
+  const cw = (rec && rec.w) || 0, cl = (rec && rec.l) || 0, cg = cw + cl;
+  if (cg < 4) return null;
+  const career = cw / cg;
+  const now = Date.now();
+  const win = 365 * 86400000;
+  let w = 0, l = 0, medals = 0, tours = 0;
+  for (const r of ((detail && detail.tours) || [])) {
+    const t = parseDay(tourStart(r[0]));
+    if (isNaN(t) || now - t > win) continue;
+    w += r[1] || 0; l += r[2] || 0; tours += 1;
+    if ((r[3] || 0) >= 1) medals += 1;
+  }
+  const games = w + l;
+  if (games < 4) return null;
+  const rate = w / games;
+  const gap = rate - career;
+  if (rate < 0.6 || gap < 0.15) return null;
+  if (!medals && gap < 0.25) return null;
+  const ippon = (() => {
+    const p = pIdx(detail.i) || {};
+    const m = methodProfile(p);
+    return m.ippon;
+  })();
+  return { w, l, games, rate, career, gap, medals, tours, ippon };
+}
+/** ⚡ 배지 HTML — 상세가 아직 없으면 아무것도 그리지 않는다(대진표는 render 전에 상세를 미리 받는다) */
+function dhBadgeHTML(idx) {
+  const info = darkHorseInfo(DATA.details[String(idx)] || null);
+  if (!info) return '';
+  const t = `다크호스 · 복병 — 최근 1년 ${info.w}승${info.l}패(${Math.round(info.rate * 100)}%) · ` +
+    `통산 ${Math.round(info.career * 100)}%${info.medals ? ` · 최근 입상 ${info.medals}건` : ''}`;
+  return `<span class="dh-badge" title="${esc(t)}" aria-label="다크호스 · 복병">⚡</span>`;
+}
+/** 유튜브 시합 영상 검색 주소 — 이름·소속으로 '유도 {이름} {소속}' */
+function ytSearchURL(name, team) {
+  return 'https://www.youtube.com/results?search_query=' +
+    encodeURIComponent(`유도 ${name || ''} ${team || ''}`.replace(/\s+/g, ' ').trim());
+}
+
 /* ---------------------------------------------------------------- tab switching */
 function setTabUI(name) {
   state.tab = name;
@@ -1077,14 +1136,17 @@ function refreshPickCard(side) {
   const nameEl = side === 'A' ? $('#pickAName') : $('#pickBName');
   const metaEl = side === 'A' ? $('#pickAMeta') : $('#pickBMeta');
   const btn = side === 'A' ? $('#pickA') : $('#pickB');
+  const vid = side === 'A' ? $('#pickAVideo') : $('#pickBVideo');
   if (!idx) {
     nameEl.textContent = '선수를 선택하세요';
     metaEl.textContent = '이름·소속·체급 검색';
     btn.classList.add('empty');
+    if (vid) { vid.classList.add('hidden'); vid.removeAttribute('href'); }
     return;
   }
   const p = pIdx(idx) || {};
-  nameEl.textContent = p.n || idx;
+  // v24 — 이름 옆 ⚡ 다크호스 배지, 아래에 시합 영상 검색 바로가기
+  nameEl.innerHTML = esc(p.n || idx) + dhBadgeHTML(idx);
   const sG = (p.sw || 0) + (p.sl || 0);
   const seasonTxt = sG ? `${seasonYear()} ${p.sw}승${p.sl}패` : `${seasonYear()} 기록 없음`;
   const careerTxt = p.w == null ? '통산 기록 없음' : `통산 ${p.w}승${p.l}패`;
@@ -1092,6 +1154,11 @@ function refreshPickCard(side) {
     `<span class="pm-2">${esc(seasonTxt)} · ${esc(careerTxt)}</span>` +
     lrBadge(DATA.details[idx]);
   btn.classList.remove('empty');
+  if (vid) {
+    vid.href = ytSearchURL(p.n, p.t);
+    vid.title = `${p.n || ''} 유튜브 시합 영상 검색`;
+    vid.classList.remove('hidden');
+  }
 }
 
 function assignPlayer(side, idx, opts = {}) {
@@ -1609,6 +1676,9 @@ function renderBracketTab() {
       saveCurrentEntry();
       state.gid = tsel.value; state.divisionIdx = 0;
       state.asOfCtx = null; state.asOf = null;      // 다른 대회 → 기준 컨텍스트 해제
+      state.school = '';                            // 다른 대회 → 학교 검색도 초기화(v24)
+      const si = $('#schoolInput');
+      if (si) si.value = '';
       fillDivisions();
       pushHistory({ bx: 0, by: Math.round(window.scrollY) });
       scheduleLiveSync('tournament');               // 대회를 바꾸면 그 대회 최신 전산망을 바로 받아온다
@@ -1783,10 +1853,23 @@ async function drawBracketNow() {
 function buildTree(level, opts) {
   const ignoreActual = !!(opts && opts.ignoreActual);
   const asOf = (opts && opts.asOf) || null;
+  // 같은 라운드·슬롯에 기록이 여러 건이면(결승 + 3·4위전, 결승 + 자리표시자 부전행 등)
+  // 실제로 치른 경기를 고른다 — 마지막에 온 행이 결승을 덮어쓰던 문제(v24).
+  const actualScore = (m) => {
+    if (!m) return -1;
+    let sc = 0;
+    if (m.winner) sc += 4;
+    if (!matchHasPlaceholder(m)) sc += 2;
+    if (!/불참/.test(String(m.left.result || '') + String(m.right.result || ''))) sc += 2;
+    if (m.bye) sc -= 3;
+    return sc;
+  };
   // v21 — 같은 체급·같은 기준(결과 무시/대회 전 as-of)의 트리는 한 번만 만든다.
   //   대진표(renderBracket)·① 시합 전 예상·② 진행 중 예상이 같은 트리를 함께 쓴다.
   const treeMemo = memoMap(MEMO.tree, level);
-  const treeKey = (ignoreActual ? 'pre' : 'live') + '|' + asOfKeyOf(asOf);
+  // v24 — 상세(전적·기술)가 늦게 도착하면 예측이 달라진다. 상세가 늘어날 때마다 열쇠를 바꿔
+  //   '상세 없이 만든 트리'가 캐시에 굳어 대진표·서포트 승률이 낮게 남는 일을 막는다.
+  const treeKey = (ignoreActual ? 'pre' : 'live') + '|' + asOfKeyOf(asOf) + '|v' + (DATA.detailVer || 0);
   const cached = treeMemo.get(treeKey);
   if (cached) return cached;
   const R = level.rounds;
@@ -1802,11 +1885,16 @@ function buildTree(level, opts) {
     const r = clamp(m.round, 1, R);
     const i = clamp(m.matchIndex, 0, slots[r - 1].length - 1);
     if (!slots[r - 1][i]) slots[r - 1][i] = { left: null, right: null, actual: null };
+    const slot = slots[r - 1][i];
     // ignoreActual: 결과를 무시하고 '대회 전 모델 예측'을 다시 돌리기 위한 모드.
     // 이때는 1회전 참가자만 배치하고, 이후 라운드는 예측 승자가 올라가게 둔다.
     // (실제 결승 대진을 그대로 쓰면 '예상 은메달'과 '예상 동메달'이 같은 선수가 되는 모순이 생긴다)
-    slots[r - 1][i].actual = ignoreActual ? null : m;
-    if (!ignoreActual || r === 1) {
+    let take = true;
+    if (!ignoreActual) {
+      if (slot.actual && actualScore(m) <= actualScore(slot.actual)) take = false;
+      else slot.actual = m;
+    }
+    if (take && (!ignoreActual || r === 1)) {
       // 예측 트리에서는 '불참자/미정' 자리표시자를 빈 자리로 본다(예상 메달에 섞이지 않게).
       // v18 — 자리표시자는 idx가 '0'으로 오기도 한다(#0 불참자). 숫자 0·101 미만 idx도 빈 자리.
       const slotIdx = (side) => {
@@ -1816,10 +1904,10 @@ function buildTree(level, opts) {
         if (badIdx || badNum || isNoShow(sd.name)) return null;
         return sd.idx;
       };
-      slots[r - 1][i].left = slotIdx('left');
-      slots[r - 1][i].right = slotIdx('right');
-      slots[r - 1][i].leftName = m.left.name;
-      slots[r - 1][i].rightName = m.right.name;
+      slot.left = slotIdx('left');
+      slot.right = slotIdx('right');
+      slot.leftName = m.left.name;
+      slot.rightName = m.right.name;
     }
   }
   // 결과 전파 + 예측
@@ -1900,7 +1988,7 @@ function renderBracket(level) {
         const res = m ? (side === 'L' ? m.left.result : m.right.result) : '';
         return `<div class="mrow ${won ? 'win' : (isActual && m.winner ? 'lose' : '')}" data-idx="${idx || ''}">` +
           `<span class="seed">${m ? (side === 'L' ? m.left.num || '' : m.right.num || '') : ''}</span>` +
-          `<span class="nm">${esc(nm)}</span>` +
+          `<span class="nm">${esc(nm)}${dhBadgeHTML(idx)}</span>` +
           `${res ? `<span class="sc">${esc(String(res).replace('승', ''))}</span>` : (sc ? `<span class="sc">${esc(sc)}</span>` : '')}` +
           `<span class="tm">${esc(teamOf(idx, side === 'L' ? 'left' : 'right'))}</span></div>`;
       };
@@ -1945,6 +2033,7 @@ function renderBracket(level) {
   renderRoundNav(level);
   renderSupport(level);        // v23 — 내 선수 맞춤 필승 서포트(입력창·경로 카드)
   highlightSupportInBracket(); // 내 선수가 속한 경기 카드·이름 하이라이트
+  renderSchool();              // v24 — 우리 학교 모아보기(같은 대회 전 종별·전 체급)
 }
 
 /* ---------- 라운드 빠른 이동 바 · 좌우 가장자리 페이드 ---------- */
@@ -2052,11 +2141,66 @@ function supportEntry(level, idx) {
   return supportCandidates(level).find((c) => c.idx === key) || null;
 }
 
+/** 이 체급 기록에서 그 선수가 '불참'으로만 적혀 있는가 — 출전 명단에만 있고 실제로 나오지 않은 선수 */
+function playerNoShowInLevel(level, idx) {
+  const key = String(idx);
+  let seen = false, noShow = false;
+  const ms = (level.matches || []).slice().sort((a, b) => (a.round - b.round) || (a.matchIndex - b.matchIndex));
+  for (const m of ms) {
+    for (const sd of ['left', 'right']) {
+      const p = m[sd] || {};
+      if (String(p.idx) !== key) continue;
+      seen = true;
+      const res = String(p.result || '');
+      if (/불참/.test(res)) noShow = true;
+      else if (/승|패/.test(res)) return false;      // 실제 경기(부전승 포함)를 한 기록이 있다
+    }
+  }
+  return seen && noShow;
+}
+
+/** 이 체급의 실제 메달(대진 결과 기준) — 금·은은 결승, 동은 준결승 패자(3·4위전 참가자 포함) */
+const MEDAL_SETS = new WeakMap();
+function levelMedalSets(level, gid) {
+  const asOf = asOfFor(gid || state.gid);
+  const key = asOfKeyOf(asOf);
+  let m = MEDAL_SETS.get(level);
+  if (!m) { m = new Map(); MEDAL_SETS.set(level, m); }
+  if (m.has(key)) return m.get(key);
+  const R = level.rounds || 1;
+  const slots = buildTree(level, { asOf });
+  const out = { gold: null, silver: null, bronze: new Set() };
+  const fin = slots[R - 1] && slots[R - 1][0];
+  const finM = fin && fin.actual;
+  if (finM && finM.winner && !finM.bye && !matchHasPlaceholder(finM)) {
+    out.gold = String(fin.winner);
+    const lose = fin.winner === fin.left ? fin.right : fin.left;
+    if (lose) out.silver = String(lose);
+  }
+  (slots[R - 2] || []).forEach((s) => {
+    if (!s || !s.actual || s.actual.bye || !s.actual.winner) return;
+    if (matchHasPlaceholder(s.actual)) return;
+    const lose = s.winner === s.left ? s.right : s.left;
+    if (lose) out.bronze.add(String(lose));
+  });
+  // 결승 라운드에 3·4위전이 따로 적힌 대회 — 참가자 모두 동메달
+  (level.matches || []).forEach((mm) => {
+    if (mm.round !== R || mm.matchIndex === 0) return;
+    ['left', 'right'].forEach((sd) => {
+      const p = mm[sd];
+      if (p && p.idx && p.name && !isNoShow(p.name)) out.bronze.add(String(p.idx));
+    });
+  });
+  m.set(key, out);
+  return out;
+}
+
 /** 내 선수의 라운드별 경로 — {rows, hurdle, refRow, stateTxt, stateCls} */
-function supportPath(level, idx) {
+function supportPath(level, idx, gid) {
   const key = String(idx);
   const R = level.rounds || 1;
-  const asOf = asOfFor(state.gid);
+  const asOf = asOfFor(gid || state.gid);
+  const noShow = playerNoShowInLevel(level, key);
   const slots = buildTree(level, { asOf });
   // 1) 내가 처음 등장하는 라운드·슬롯 (128강 대회면 1회전 슬롯)
   let r0 = 0, i0 = 0;
@@ -2074,6 +2218,11 @@ function supportPath(level, idx) {
     const i = i0 >> (r - r0);
     const s = (slots[r - 1] || [])[i];
     if (!s) break;
+    // 모델이 지는 쪽으로 본 경기라도 '내가 올라간다면'의 상대는 계속 그린다(v23 규칙).
+    // 다만 빈 슬롯(아무도 배치되지 않은 자리)에서 끊는다 — 부전으로 끊긴 선수의 경로가
+    // 다른 경기의 같은 인덱스 슬롯(예: 결승 자리)으로 잘못 이어지지 않게 한다(v24).
+    // 빈 슬롯(아무도 배치되지 않음)이면 경로 끝
+    if (!s.actual && !s.left && !s.right) break;
     // 상대 — 1회전은 같은 슬롯의 반대편, 이후는 인접 슬롯(다른 절반)의 승자
     let oppIdx = null;
     if (r === r0) {
@@ -2128,12 +2277,17 @@ function supportPath(level, idx) {
   }
 
   let stateTxt = '결승까지 예상 경로', stateCls = '';
-  if (last && last.status === 'win' && last.round === R) { stateTxt = '🏆 우승 확정'; stateCls = 'gold'; }
+  const ms = levelMedalSets(level, gid);
+  if (ms.gold === key) { stateTxt = '🏆 우승 확정'; stateCls = 'gold'; }
+  else if (ms.silver === key) { stateTxt = '🥈 준우승(은메달)'; stateCls = 'silver'; }
+  else if (ms.bronze.has(key)) { stateTxt = '🥉 동메달'; stateCls = 'bronze'; }
+  else if (noShow) { stateTxt = '이 대회 불참'; stateCls = 'out'; }
+  else if (last && last.status === 'win' && last.round === R) { stateTxt = '🏆 우승 확정'; stateCls = 'gold'; }
   else if (last && last.status === 'loss') {
     if (last.round === R) { stateTxt = '🥈 준우승(은메달)'; stateCls = 'silver'; }
     else { stateTxt = `${last.roundName} 탈락`; stateCls = 'out'; }
   } else if (last && last.round === R && last.status === 'pred') { stateTxt = '결승 진출 예상'; stateCls = 'live'; }
-  return { rows, hurdle, refRow, stateTxt, stateCls };
+  return { rows, hurdle, refRow, stateTxt, stateCls, noShow };
 }
 
 /** 상대 한 줄 — 주력 방향 · 조심할 주특기 · 내가 노릴 실점 취약 */
@@ -2194,7 +2348,11 @@ function selectSupport(idx) {
   state.supportIdx = String(idx);
   const me = supportEntry(SUPPORT.level, idx);
   const input = $('#supInput');
-  if (input) input.value = me ? me.name : pName(idx);
+  if (input) {
+    input.value = me ? me.name : pName(idx);
+    // 이름을 고르면 브라우저 자동완성(datalist) 목록을 닫는다 — 목록이 서포트 줄을 덮어 탭을 가로챈다
+    if (document.activeElement === input) input.blur();
+  }
   hideSupportCands();
   const clearBtn = $('#supClear');
   if (clearBtn) clearBtn.classList.remove('hidden');
@@ -2260,23 +2418,26 @@ function renderSupportBody() {
   if (!level) return;
   const idx = state.supportIdx != null ? String(state.supportIdx) : null;
   if (!idx) {
+    $('#supActions').classList.add('hidden');
     body.appendChild(el('div', 'sup-empty',
       '<b>내 이름을 넣어 보세요.</b> 이 체급 참가 선수 중에서 고르면 1회전부터 결승까지 만날 상대와 ' +
       '가장 주의할 선수, 라운드별 공략법을 정리해 드립니다.'));
     return;
   }
   const me = supportEntry(level, idx) || { idx, name: pName(idx), team: pTeam(idx), num: null };
-  const path = supportPath(level, idx);
+  const path = supportPath(level, idx, state.gid);
   if (!path || !path.rows.length) {
+    $('#supActions').classList.add('hidden');
     body.appendChild(el('div', 'sup-empty',
       `${esc(me.name)} 선수는 이 체급 대진표에서 자리를 찾지 못했습니다(참가 명단만 있고 대진이 비어 있을 수 있습니다).`));
     return;
   }
+  $('#supActions').classList.remove('hidden');
 
   // 머리 — 내 선수 · 소속 · 체급 · 상태
   const metaBits = [me.team, level.levelName, me.num ? `${me.num}번` : ''].filter(Boolean);
   const head = el('div', 'sup-head');
-  head.innerHTML = `<div class="sup-who"><b>${esc(me.name)}</b><span>${esc(metaBits.join(' · '))}</span></div>` +
+  head.innerHTML = `<div class="sup-who"><b>${esc(me.name)}${dhBadgeHTML(idx)}</b><span>${esc(metaBits.join(' · '))}</span></div>` +
     `<span class="sup-state ${path.stateCls}">${esc(path.stateTxt)}</span>`;
   body.appendChild(head);
 
@@ -2285,7 +2446,7 @@ function renderSupportBody() {
     const h = path.hurdle;
     body.appendChild(el('div', 'sup-hurdle',
       '<span class="hwk">⚠️ 최대 고비</span>' +
-      `<b>${esc(h.roundName)} ${esc(h.oppName)}</b>` +
+      `<b>${esc(h.roundName)} ${esc(h.oppName)}${dhBadgeHTML(h.oppIdx)}</b>` +
       (h.oppTeam ? `<s>${esc(h.oppTeam)}</s>` : '') +
       '<span class="hmeta">' +
       `<span class="hp">예측 승률 ${Math.round(h.myP * 100)}%</span>` +
@@ -2301,7 +2462,7 @@ function renderSupportBody() {
     const pLabel = r.status === 'win' ? '확정 승' : r.status === 'loss' ? '확정 패'
       : r.status === 'bye' ? '부전' : r.status === 'wait' ? '미정' : '예측';
     const oppHTML = r.oppIdx
-      ? `<div class="sr-opp"><span class="nm">${esc(r.oppName)}</span>` +
+      ? `<div class="sr-opp"><span class="nm">${esc(r.oppName)}${dhBadgeHTML(r.oppIdx)}</span>` +
         `<span class="tm">${esc(r.oppTeam || '')}</span></div>` +
         `<div class="sr-chips">${supportChips(r.oppIdx).map(([c, t]) => `<span class="chip ${c}">${esc(t)}</span>`).join('')}</div>`
       : `<div class="sr-opp"><span class="nm dim">${r.status === 'bye' ? '부전 진출' : '상대 미정'}</span>` +
@@ -2357,6 +2518,461 @@ function renderSupport(level) {
   const clearBtn = $('#supClear');
   if (clearBtn) clearBtn.classList.toggle('hidden', state.supportIdx == null);
   renderSupportBody();
+}
+
+/* ================================================================ v24 공략 카드 PNG
+   서포트 카드를 1080px 세로형 이미지로 그려 카톡으로 바로 보낼 수 있게 저장한다.
+   다크 네이비 배경 + 골드 테마, 글자는 크게(이름 68px·상대 34px·승률 36px).
+   내용: 선수 이름·소속·체급·상태 / ⚠️ 최대 고비 / 라운드별 상대·예상 승률·좌우 방향·주의/공략 기술. */
+function cardFont() {
+  return '"Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif';
+}
+function roundRect(g, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  g.beginPath();
+  g.moveTo(x + rr, y);
+  g.arcTo(x + w, y, x + w, y + h, rr);
+  g.arcTo(x + w, y + h, x, y + h, rr);
+  g.arcTo(x, y + h, x, y, rr);
+  g.arcTo(x, y, x + w, y, rr);
+  g.closePath();
+}
+function fitText(g, text, maxW) {
+  let t = String(text == null ? '' : text);
+  if (g.measureText(t).width <= maxW) return t;
+  while (t.length > 1 && g.measureText(t + '…').width > maxW) t = t.slice(0, -1);
+  return t + '…';
+}
+function wrapLines(g, text, maxW, maxLines) {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  const lines = [];
+  let cur = '';
+  for (const w of words) {
+    const next = cur ? `${cur} ${w}` : w;
+    if (g.measureText(next).width <= maxW) { cur = next; continue; }
+    if (cur) lines.push(cur);
+    cur = w;
+    if (lines.length === maxLines) break;
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  return lines;
+}
+
+function supportCardCanvas(level, idx) {
+  const me = supportEntry(level, idx) || { name: pName(idx), team: pTeam(idx), num: null };
+  const path = supportPath(level, idx, state.gid);
+  if (!path || !path.rows.length) return null;
+  const W = 1080, PAD = 56;
+  const F = cardFont();
+  const rows = path.rows.map((r) => {
+    const chips = r.oppIdx ? supportChips(r.oppIdx) : [];
+    return { r, chipTxt: chips.map((x) => x[1]).join(' · ') };
+  });
+  const probe = document.createElement('canvas').getContext('2d');
+  const innerW = W - PAD * 2 - 32;
+  rows.forEach((x) => {
+    probe.font = `600 21px ${F}`;
+    x.chipLines = x.chipTxt ? wrapLines(probe, x.chipTxt, innerW - 150 - 130, 2) : [];
+    x.h = 104 + (x.chipLines.length > 1 ? (x.chipLines.length - 1) * 27 : 0);
+  });
+  const HEAD = 300, HURDLE = 176, ROAD_T = 76, FOOT = 132;
+  const roadH = rows.reduce((s, x) => s + x.h + 10, 0);
+  const H = HEAD + HURDLE + ROAD_T + roadH + FOOT;
+
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  // 배경 — 다크 네이비 + 옥수수빛 광원
+  const bg = g.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#0b1220'); bg.addColorStop(0.5, '#0d1728'); bg.addColorStop(1, '#091120');
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  const glow = g.createRadialGradient(W * 0.88, 0, 0, W * 0.88, 0, 760);
+  glow.addColorStop(0, 'rgba(246,196,69,.17)'); glow.addColorStop(1, 'rgba(246,196,69,0)');
+  g.fillStyle = glow; g.fillRect(0, 0, W, 560);
+  // 금테두리 + 상단 골드 라인
+  g.strokeStyle = 'rgba(246,196,69,.5)'; g.lineWidth = 3;
+  roundRect(g, 24, 24, W - 48, H - 48, 30); g.stroke();
+  g.fillStyle = '#f6c445'; roundRect(g, PAD, 58, 96, 8, 4); g.fill();
+
+  g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+  g.fillStyle = '#f6c445'; g.font = `800 24px ${F}`;
+  g.fillText('유도 승자예측 · 필승 공략 카드', PAD, 112);
+
+  // 상태 배지(오른쪽 위)
+  const stTxt = path.stateTxt || '결승까지 예상 경로';
+  g.font = `800 24px ${F}`;
+  const stW = Math.min(g.measureText(stTxt).width + 44, 360);
+  const stX = W - PAD - stW;
+  const stTone = path.stateCls === 'gold' ? ['rgba(246,196,69,.16)', 'rgba(246,196,69,.6)', '#fcd34d']
+    : path.stateCls === 'silver' ? ['rgba(203,213,225,.12)', 'rgba(203,213,225,.5)', '#e2e8f0']
+    : path.stateCls === 'bronze' ? ['rgba(217,141,95,.14)', 'rgba(217,141,95,.55)', '#e6a97f']
+    : path.stateCls === 'out' ? ['rgba(148,163,184,.1)', 'rgba(148,163,184,.4)', '#94a3b8']
+    : ['rgba(56,189,248,.13)', 'rgba(56,189,248,.45)', '#7dd3fc'];
+  roundRect(g, stX, 84, stW, 46, 23);
+  g.fillStyle = stTone[0]; g.fill();
+  g.strokeStyle = stTone[1]; g.lineWidth = 2; g.stroke();
+  g.fillStyle = stTone[2]; g.textAlign = 'center';
+  g.fillText(fitText(g, stTxt, stW - 30), stX + stW / 2, 116);
+  g.textAlign = 'left';
+
+  // 이름 · 소속 · 체급
+  g.fillStyle = '#e8eefc'; g.font = `900 68px ${F}`;
+  g.fillText(fitText(g, me.name, W - PAD * 2 - 330), PAD, 200);
+  const metaBits = [me.team, level.levelName, me.num ? `${me.num}번` : ''].filter(Boolean);
+  g.fillStyle = '#8ea1c0'; g.font = `600 27px ${F}`;
+  g.fillText(fitText(g, metaBits.join(' · '), W - PAD * 2 - 40), PAD, 246);
+
+  g.strokeStyle = '#1e2c44'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(PAD, HEAD); g.lineTo(W - PAD, HEAD); g.stroke();
+
+  // 최대 고비
+  const hy = HEAD + 16;
+  roundRect(g, PAD, hy, W - PAD * 2, 150, 18);
+  g.fillStyle = 'rgba(42,29,18,.92)'; g.fill();
+  g.strokeStyle = '#6b4a1e'; g.lineWidth = 2; g.stroke();
+  g.fillStyle = '#fbbf24'; g.font = `900 24px ${F}`;
+  g.fillText('⚠️ 최대 고비', PAD + 26, hy + 44);
+  const h = path.hurdle;
+  if (h) {
+    g.fillStyle = '#fff1d6'; g.font = `900 34px ${F}`;
+    g.fillText(fitText(g, `${h.roundName} ${h.oppName}`, W - PAD * 2 - 300), PAD + 26, hy + 98);
+    g.fillStyle = '#c9a97a'; g.font = `600 22px ${F}`;
+    g.fillText(fitText(g, h.oppTeam || '', W - PAD * 2 - 300), PAD + 26, hy + 130);
+    g.textAlign = 'right';
+    g.fillStyle = '#fcd34d'; g.font = `900 36px ${F}`;
+    g.fillText(`${Math.round(h.myP * 100)}%`, W - PAD - 26, hy + 98);
+    g.fillStyle = '#c9a97a'; g.font = `700 19px ${F}`;
+    g.fillText(h.decided ? (h.won ? '실제 승' : '실제 패') : '예측 승률', W - PAD - 26, hy + 126);
+    g.textAlign = 'left';
+  } else {
+    g.fillStyle = '#c9a97a'; g.font = `700 24px ${F}`;
+    g.fillText('경로 상 상대 미정', PAD + 26, hy + 110);
+  }
+
+  // 라운드별 경로
+  const rtY = HEAD + HURDLE + 46;
+  g.fillStyle = '#e8eefc'; g.font = `900 30px ${F}`;
+  g.fillText('결승까지 경로', PAD, rtY);
+  g.textAlign = 'right'; g.fillStyle = '#63748f'; g.font = `600 20px ${F}`;
+  g.fillText('라운드별 상대 · 예측 승률 · 공략', W - PAD, rtY);
+  g.textAlign = 'left';
+
+  let y = HEAD + HURDLE + ROAD_T;
+  rows.forEach((x) => {
+    const r = x.r;
+    roundRect(g, PAD, y, W - PAD * 2, x.h, 16);
+    g.fillStyle = '#0e1828'; g.fill();
+    g.lineWidth = 2;
+    g.strokeStyle = r.status === 'win' ? '#6b541e' : r.status === 'loss' ? '#3a4256' : '#1e2c44';
+    g.stroke();
+    // 라운드 배지
+    roundRect(g, PAD + 18, y + 26, 110, 46, 10);
+    g.fillStyle = r.status === 'win' ? '#2a2312' : r.status === 'loss' ? '#1a1f2c' : '#12283f'; g.fill();
+    g.strokeStyle = r.status === 'win' ? '#6b541e' : r.status === 'loss' ? '#3a4256' : '#1f4b6b'; g.stroke();
+    g.fillStyle = r.status === 'win' ? '#fcd34d' : r.status === 'loss' ? '#cbd5e1' : '#9ad4ff';
+    g.font = `900 24px ${F}`; g.textAlign = 'center';
+    g.fillText(r.roundName, PAD + 73, y + 57);
+    g.textAlign = 'left';
+    // 상대 이름 · 소속
+    const nx = PAD + 146;
+    const nm = r.oppIdx ? r.oppName : (r.status === 'bye' ? '부전 진출' : '상대 미정');
+    g.fillStyle = r.status === 'win' ? '#fcd34d' : r.status === 'loss' ? '#9fb0c9' : '#e8eefc';
+    g.font = `800 34px ${F}`;
+    const nmW = Math.min(g.measureText(nm).width, 420);
+    g.fillText(fitText(g, nm, 420), nx, y + 52);
+    if (r.oppTeam) {
+      g.fillStyle = '#63748f'; g.font = `600 21px ${F}`;
+      g.fillText(fitText(g, r.oppTeam, 330), nx + nmW + 14, y + 52);
+    }
+    // 공략 칩
+    if (x.chipLines.length) {
+      g.fillStyle = '#a5b4c8'; g.font = `600 21px ${F}`;
+      x.chipLines.forEach((ln, i) => g.fillText(ln, nx, y + 84 + i * 27));
+    }
+    // 승률
+    const pct = r.myP != null ? `${Math.round(r.myP * 100)}%` : '—';
+    g.textAlign = 'right';
+    g.fillStyle = r.status === 'win' ? '#fcd34d' : r.status === 'loss' ? '#9fb0c9' : '#7dd3fc';
+    g.font = `900 36px ${F}`;
+    g.fillText(pct, W - PAD - 24, y + 54);
+    g.fillStyle = '#63748f'; g.font = `700 19px ${F}`;
+    const lab = r.status === 'win' ? '확정 승' : r.status === 'loss' ? '확정 패'
+      : r.status === 'bye' ? '부전' : r.status === 'wait' ? '미정' : '예측';
+    g.fillText(lab, W - PAD - 24, y + 82);
+    g.textAlign = 'left';
+    y += x.h + 10;
+  });
+
+  // 꼬리말
+  const fy = H - FOOT + 34;
+  g.strokeStyle = '#1e2c44'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(PAD, fy - 24); g.lineTo(W - PAD, fy - 24); g.stroke();
+  g.fillStyle = '#8ea1c0'; g.font = `600 21px ${F}`;
+  g.fillText('스포츠다이어리 유도 전산망 · 이 대회 전(as-of) 기준 · 좌우는 던지는 기술 방향', PAD, fy + 8);
+  g.fillStyle = '#f6c445'; g.font = `800 22px ${F}`;
+  g.fillText('유도 승자예측 v24 · https://is.gd/n6V8Qs', PAD, fy + 42);
+  const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '.');
+  g.textAlign = 'right'; g.fillStyle = '#63748f'; g.font = `600 20px ${F}`;
+  g.fillText(today, W - PAD, fy + 42);
+  g.textAlign = 'left';
+  return c;
+}
+
+function saveSupportCard() {
+  const level = SUPPORT.level;
+  const idx = state.supportIdx != null ? String(state.supportIdx) : null;
+  if (!level || !idx) { toast('먼저 내 선수를 골라 주세요.'); return; }
+  let canvas = null;
+  try { canvas = supportCardCanvas(level, idx); } catch (e) { canvas = null; }
+  if (!canvas) { toast('이 선수의 공략 카드를 만들 수 없습니다.'); return; }
+  const me = supportEntry(level, idx) || {};
+  const safe = String(me.name || pName(idx) || '선수').replace(/[\\/:*?"<>|]/g, '');
+  const done = (blob) => {
+    if (!blob) { toast('이미지 저장에 실패했습니다.'); return; }
+    const a = document.createElement('a');
+    const href = URL.createObjectURL(blob);
+    a.href = href;
+    a.download = `${safe}_필승공략카드.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 8000);
+    toast('공략 카드를 저장했습니다 — 카톡으로 바로 보내 보세요');
+  };
+  if (canvas.toBlob) canvas.toBlob(done, 'image/png');
+  else done(null);
+}
+
+/* ================================================================ v24 우리 학교 모아보기
+   지금 고른 대회의 전 종별·전 체급 대진표를 모두 받아, 한 학교 선수 전원을 한 화면에 모은다.
+   · 상태: 우승/준우승/동메달/탈락/진행 중 몇 강/출전 대기
+   · 다음(또는 마지막) 상대와 모델 예측 승률 — 서포트 카드와 같은 계산(supportPath/predictPA)
+   · 줄을 누르면 그 체급 대진표로 이동하며 그 선수의 필승 서포트까지 선택된다 */
+const SCHOOL = { gid: null, levels: [], teams: [], loading: null, loaded: false };
+
+function schoolReset() {
+  SCHOOL.gid = state.gid;
+  SCHOOL.levels = [];
+  SCHOOL.teams = [];
+  SCHOOL.loaded = false;
+  SCHOOL.loading = null;
+  SCHOOL.rowsKey = '';
+  SCHOOL.rowsReady = false;
+  SCHOOL.token = (SCHOOL.token || 0) + 1;
+}
+
+function schoolLoad() {
+  if (SCHOOL.gid !== state.gid) schoolReset();
+  if (SCHOOL.loaded) return Promise.resolve(SCHOOL);
+  if (SCHOOL.loading) return SCHOOL.loading;
+  const gid = state.gid;
+  const t = DATA.tIndex[gid];
+  SCHOOL.loading = (async () => {
+    const out = [];
+    if (t) {
+      const lists = await Promise.all((t.divisions || []).map(async (dv, di) => {
+        const data = await getBracket(gid, dv.code);
+        if (!data) return [];
+        const div = data.divisions ? data.divisions.find((d) => d.code === dv.code)
+          : (data.division && data.division.code === dv.code ? data.division : null);
+        if (!div) return [];
+        return (div.levels || []).map((lv) => ({ level: lv, divCode: dv.code, divName: dv.name, divIdx: di }));
+      }));
+      lists.forEach((l) => out.push(...l));
+    }
+    if (SCHOOL.gid !== gid) return SCHOOL;      // 불러오는 사이 대회가 바뀌었다
+    SCHOOL.levels = out;
+    const cnt = {};
+    out.forEach((e) => supportCandidates(e.level).forEach((cd) => {
+      const tm = (cd.team || '').trim();
+      if (tm) cnt[tm] = (cnt[tm] || 0) + 1;
+    }));
+    SCHOOL.teams = Object.keys(cnt).map((name) => ({ name, n: cnt[name] }))
+      .sort((a, b) => (b.n - a.n) || a.name.localeCompare(b.name));
+    SCHOOL.loaded = true;
+    SCHOOL.loading = null;
+    return SCHOOL;
+  })().catch(() => { SCHOOL.loading = null; return SCHOOL; });
+  return SCHOOL.loading;
+}
+
+/** 이 체급에서 그 선수의 현재 상태 + 다음(또는 마지막) 상대 */
+function schoolStatus(level, idx) {
+  const path = supportPath(level, idx, state.gid);
+  if (!path || !path.rows.length) return { txt: '대진 없음', cls: 'out', next: '' };
+  const key = String(idx);
+  const ms = levelMedalSets(level, state.gid);
+  const rows = path.rows;
+  const last = rows[rows.length - 1];
+  const R = level.rounds || rows.length;
+  let txt = '', cls = 'wait';
+  if (ms.gold === key) { txt = '🏆 우승'; cls = 'gold'; }
+  else if (ms.silver === key) { txt = '🥈 준우승'; cls = 'silver'; }
+  else if (ms.bronze.has(key)) { txt = '🥉 동메달'; cls = 'bronze'; }
+  else if (path.noShow) { txt = '불참'; cls = 'out'; }
+  else if (last.status === 'win' && last.round === R) { txt = '🏆 우승'; cls = 'gold'; }
+  else if (last.status === 'loss') {
+    if (last.round === R) { txt = '🥈 준우승'; cls = 'silver'; }
+    else if (last.round === R - 1 && R >= 2) { txt = '🥉 동메달'; cls = 'bronze'; }
+    else { txt = `${last.roundName} 탈락`; cls = 'out'; }
+  } else {
+    const nx0 = rows.find((r) => r.status === 'pred');
+    if (nx0) { txt = `진행 중 · ${nx0.roundName}`; cls = 'live'; }
+    else if (last.status === 'bye') { txt = '부전 진출'; cls = 'live'; }
+    else { txt = '출전 대기'; cls = 'wait'; }
+  }
+  const nx = rows.find((r) => r.status === 'pred' && r.oppIdx);
+  let next = '';
+  if (path.noShow) next = '출전 명단에 있으나 이 대회 불참';
+  else if (nx) {
+    next = `다음 ${nx.roundName} ${nx.oppName}${nx.oppTeam ? ` (${nx.oppTeam})` : ''} · 예측 ${Math.round(nx.myP * 100)}%`;
+  } else {
+    const done = rows.slice().reverse().find((r) => r.oppIdx);
+    if (done) {
+      next = `마지막 ${done.roundName} ${done.oppName} · ` +
+        (done.status === 'win' ? '승' : done.status === 'loss' ? '패' : '기록') +
+        (done.myP != null ? ` (예측 ${Math.round(done.myP * 100)}%)` : '');
+    }
+  }
+  return { txt, cls, next };
+}
+
+function renderSchool() {
+  const body = $('#schoolBody'), input = $('#schoolInput'), dl = $('#schoolList'), hint = $('#schoolHint');
+  if (!body) return;
+  if (SCHOOL.gid !== state.gid) {
+    schoolReset();
+    if (input) input.value = '';
+    state.school = '';
+  }
+  const q = String(state.school || '').trim();
+  if (hint) hint.textContent = SCHOOL.loaded
+    ? `이 대회 ${SCHOOL.teams.length}개 학교` : '이 대회 전 종별·전 체급';
+  if (!SCHOOL.loaded) {
+    body.innerHTML = SCHOOL.loading
+      ? '<p class="school-note">이 대회 전 종별·전 체급 명단을 불러오는 중…</p>'
+      : '<p class="school-note">학교 이름을 넣으면 이 대회 <b>전 종별·전 체급</b>에서 그 학교 선수 전원의 상태·다음 상대를 모아 보여 드립니다.</p>';
+    return;
+  }
+  if (dl) {
+    dl.innerHTML = SCHOOL.teams.slice(0, 500)
+      .map((t) => `<option value="${esc(t.name)}" label="${t.n}명"></option>`).join('');
+  }
+  const clearBtn = $('#schoolClear');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !q);
+  if (!q) {
+    const players = SCHOOL.levels.reduce((s, e) => s + (supportCandidates(e.level).length), 0);
+    body.innerHTML = `<p class="school-note">이 대회 참가 학교 <b>${SCHOOL.teams.length}</b>곳 · 선수 <b>${players}</b>명. 학교 이름을 넣어 보세요.</p>`;
+    return;
+  }
+  const hit = SCHOOL.teams.filter((t) => {
+    const bare = t.name.replace(/학교$/, '');
+    const qb = q.replace(/학교$/, '');
+    return t.name.includes(q) || (qb && bare.includes(qb));
+  });
+  if (!hit.length) {
+    body.innerHTML = `<p class="school-note">‘${esc(q)}’ 학교가 이 대회 명단에 없습니다. 학교 이름을 다시 확인해 주세요.</p>`;
+    return;
+  }
+  const names = new Set(hit.map((t) => t.name));
+  const levels = SCHOOL.levels.filter((e) =>
+    supportCandidates(e.level).some((cd) => names.has((cd.team || '').trim())));
+  if (!levels.length) {
+    body.innerHTML = `<p class="school-note">‘${esc(q)}’ 선수가 이 대회 대진표에 아직 없습니다.</p>`;
+    return;
+  }
+  // 예상 승률은 선수 상세(전적·기술·맞대결)가 있어야 정확하다 — 대진표와 같은 계산식을 쓰려면
+  // 그 학교가 나가는 체급의 선수 상세를 먼저 받아 둔다(처음 한 번만).
+  const key = hit.map((t) => t.name).join('|');
+  if (SCHOOL.rowsKey !== key) {
+    SCHOOL.rowsKey = key;
+    SCHOOL.rowsReady = false;
+    const token = (SCHOOL.token = (SCHOOL.token || 0) + 1);
+    body.innerHTML = `<p class="school-note">‘${esc(q)}’ 선수들의 대진·예상 승률을 계산하는 중…</p>`;
+    Promise.all(levels.map((e) => preloadLevelDetails(e.level)))
+      .then(() => {
+        if (token !== SCHOOL.token) return;
+        SCHOOL.rowsReady = true;
+        renderSchoolRows(names);
+      })
+      .catch(() => {
+        if (token !== SCHOOL.token) return;
+        SCHOOL.rowsReady = true;
+        renderSchoolRows(names);
+      });
+    return;
+  }
+  if (!SCHOOL.rowsReady) return;      // 상세를 받는 중 — 끝나면 renderSchoolRows가 그린다
+  renderSchoolRows(names);
+}
+
+/** 학교 선수 줄 그리기 — 상세가 다 도착한 뒤 schoolStatus(supportPath/predictPA)로 계산한다 */
+function renderSchoolRows(names) {
+  const body = $('#schoolBody');
+  if (!body) return;
+  const rows = [];
+  SCHOOL.levels.forEach((e) => {
+    supportCandidates(e.level)
+      .filter((cd) => names.has((cd.team || '').trim()))
+      .sort((a, b) => ((a.num || 9999) - (b.num || 9999)) || String(a.name).localeCompare(String(b.name)))
+      .forEach((cd) => rows.push({ e, cd, st: schoolStatus(e.level, cd.idx) }));
+  });
+  if (!rows.length) {
+    body.innerHTML = '<p class="school-note">이 대회 대진표에서 해당 학교 선수를 찾지 못했습니다.</p>';
+    return;
+  }
+  const sum = { gold: 0, silver: 0, bronze: 0, live: 0, out: 0, wait: 0 };
+  rows.forEach((r) => { sum[r.st.cls] = (sum[r.st.cls] || 0) + 1; });
+  body.innerHTML = '';
+  const bits = [];
+  if (sum.gold) bits.push(`🏆${sum.gold}`);
+  if (sum.silver) bits.push(`🥈${sum.silver}`);
+  if (sum.bronze) bits.push(`🥉${sum.bronze}`);
+  if (sum.live) bits.push(`진행 ${sum.live}`);
+  if (sum.out) bits.push(`탈락 ${sum.out}`);
+  const schoolNames = SCHOOL.teams.filter((t) => names.has(t.name)).map((t) => t.name);
+  body.appendChild(el('div', 'school-sum',
+    `<div class="school-sum-a"><b>${esc(schoolNames.join(' · '))}</b> · 출전 <b>${rows.length}</b>명</div>` +
+    (bits.length ? `<div class="school-sum-b">${esc(bits.join(' · '))}</div>` : '')));
+  let curDiv = '';
+  rows.forEach(({ e, cd, st }) => {
+    if (e.divName !== curDiv) {
+      curDiv = e.divName;
+      body.appendChild(el('div', 'school-div', esc(curDiv)));
+    }
+    const b = el('button', 'school-row');
+    b.type = 'button';
+    b.innerHTML = `<span class="sl-lv">${esc(e.level.levelName)}</span>` +
+      `<span class="sl-mid"><span class="sl-nm">${esc(cd.name)}${dhBadgeHTML(cd.idx)}</span>` +
+      `<span class="sl-sub">${esc(st.next || '상대 미정')}</span></span>` +
+      `<span class="sl-state ${st.cls}">${esc(st.txt)}</span>`;
+    b.title = `${cd.name} · ${e.divName} ${e.level.levelName} — 눌러서 이 체급 대진표·필승 서포트로`;
+    b.onclick = () => openSchoolPlayer(e.divCode, e.level.levelCode, cd.idx);
+    body.appendChild(b);
+  });
+  body.appendChild(el('p', 'school-foot',
+    '상태·승률은 이 대회 전적 기준이고, 줄을 누르면 그 체급 대진표와 내 선수 필승 서포트로 이동합니다.'));
+}
+
+function openSchoolPlayer(divCode, levelCode, idx) {
+  const t = DATA.tIndex[state.gid];
+  if (!t) return;
+  const di = t.divisions.findIndex((d) => d.code === divCode);
+  saveCurrentEntry();
+  if (di >= 0) state.divisionIdx = di;
+  state.levelCode = levelCode;
+  state.supportIdx = String(idx);
+  const tsel = $('#selTournament');
+  if (tsel) tsel.value = state.gid;
+  fillDivisions();
+  state.supportIdx = String(idx);       // fillLevels→drawBracket→renderSupport이 선택을 유지한다
+  drawBracket();
+  pushHistory({ by: 0 });
+  bracketDrawPromise.then(() => {
+    renderSupportBody();
+    const card = $('#supportCard');
+    if (card) window.scrollTo({ top: card.getBoundingClientRect().top + window.scrollY - 96, behavior: 'smooth' });
+  });
 }
 
 /** 예상 메달 — 대진표와 같은 트리에서 뽑아 상단 예상 메달과 하단 4강·결승이 어긋나지 않게 한다.
@@ -2949,6 +3565,15 @@ async function openPlayer(idx, opts = {}) {
   head.innerHTML = `<div class="ava">${esc((p.n || '?').slice(0, 1))}</div>
     <div><h2>${esc(p.n)}</h2><p>${esc([p.t, p.sdiv || p.div, p.slv || p.lv].filter(Boolean).join(' · '))}${p.b ? ` · ${p.b}년생` : ''}</p></div>`;
   box.appendChild(head);
+
+  // v24 — 🎥 시합 영상(유튜브) 원클릭 바로 찾기
+  const vid = el('a', 'video-search',
+    `🎥 시합 영상 검색 <s>유도 ${esc(p.n || '')} ${esc(p.t || '')}</s>`);
+  vid.href = ytSearchURL(p.n, p.t);
+  vid.target = '_blank';
+  vid.rel = 'noopener noreferrer';
+  vid.title = `${p.n || ''} 유튜브 시합 영상 검색`;
+  box.appendChild(vid);
 
   const stats = el('div', 'card rec-duo');
   const w = p.w, l = p.l;
@@ -3740,6 +4365,34 @@ function bind() {
   }
   const supClear = $('#supClear');
   if (supClear) supClear.onclick = () => clearSupport();
+  const supSave = $('#supSaveImg');
+  if (supSave) supSave.onclick = () => saveSupportCard();
+  // v24 — 우리 학교 모아보기: 처음 초점을 받을 때 그 대회 전 체급 명단을 불러온다
+  const schoolInput = $('#schoolInput');
+  if (schoolInput) {
+    const kick = () => schoolLoad().then(renderSchool).catch(() => {});
+    schoolInput.addEventListener('focus', kick);
+    schoolInput.addEventListener('click', kick);
+    schoolInput.addEventListener('input', () => {
+      state.school = schoolInput.value;
+      renderSchool();
+      kick();
+      // 학교 이름을 정확히 다 적으면 자동완성 목록을 닫아 결과 줄을 바로 누를 수 있게 한다
+      const v = schoolInput.value.trim();
+      if (v && SCHOOL.loaded && SCHOOL.teams.some((t) => t.name === v)) setTimeout(() => schoolInput.blur(), 60);
+    });
+    schoolInput.addEventListener('change', () => {
+      state.school = schoolInput.value;
+      schoolLoad().then(renderSchool).catch(() => {});
+    });
+  }
+  const schoolClear = $('#schoolClear');
+  if (schoolClear) schoolClear.onclick = () => {
+    state.school = '';
+    const inp = $('#schoolInput');
+    if (inp) inp.value = '';
+    renderSchool();
+  };
   $('#btnRefresh').onclick = () => refreshEverything();
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closePicker();
