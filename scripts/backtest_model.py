@@ -152,7 +152,8 @@ def run_level(ctx, gid, tinfo, lv):
 
 def medal_hits(pred, act):
     """예측 4명 vs 실제 금·은·동2 — 앱의 '적중' 배지와 같이 자리별로 비교한다.
-    (예상 금메달이 실제 은메달이면 '빗나감' — 앱 화면의 적중 수와 같은 기준)"""
+    (예상 금메달이 실제 은메달이면 '빗나감' — 앱 화면의 적중 수와 같은 기준)
+    두 번째 값은 순위 무관 포함 수(예상 4명 중 실제 입상자 수)."""
     got = []
     if act.get('gold'):
         got.append(act['gold'])
@@ -167,13 +168,15 @@ def medal_hits(pred, act):
         idx = str(person.get('idx') or '')
         if idx and i < len(p) and str(p[i]) == idx:
             hits += 1
-    return hits, len(got)
+    pred_ids = {str(x) for x in p if x}
+    any_hits = sum(1 for person in got if str(person.get('idx') or '') in pred_ids)
+    return hits, len(got), any_hits
 
 
 def evaluate(ctx, gids, verbose=True, detail_rows=False):
     ti = tindex()
     mg = mh = mm = 0
-    lv_med = lv_hits = 0
+    lv_med = lv_hits = any_hits = 0
     gold_n = gold_hit = 0
     rows = []
     for gid in gids:
@@ -186,14 +189,14 @@ def evaluate(ctx, gids, verbose=True, detail_rows=False):
             r = run_level(ctx, gid, t, lv)
             g = r['games']
             corr = sum(1 for x in g if (x['p'] >= 0.5) == (x['win'] == 'L'))
-            h, n = medal_hits(r['med'], r['act'])
+            h, n, ha = medal_hits(r['med'], r['act'])
             mg += len(g); mh += corr
             pg = (r['med'].get('gold') or {}).get('idx')
             ag = (r['act'].get('gold') or {}).get('idx')
             if ag:
                 gold_n += 1; gold_hit += 1 if str(pg) == str(ag) else 0
             if n:
-                lv_med += n; lv_hits += h; mm += 1
+                lv_med += n; lv_hits += h; any_hits += ha; mm += 1
             rows.append(dict(gid=gid, div=r['div'], level=r['level'], games=len(g), corr=corr,
                              hits=h, medals=n, gold=(1 if (ag and str(pg) == str(ag)) else 0),
                              pred=[(r['med'].get('gold') or {}).get('name'),
@@ -204,11 +207,13 @@ def evaluate(ctx, gids, verbose=True, detail_rows=False):
                                  + [x.get('name') for x in (r['act'].get('bronze') or [])[:2]]))
     res = dict(match_n=mg, match_hit=mh, match_acc=(mh / mg if mg else 0),
                medal_n=lv_med, medal_hit=lv_hits, medal_acc=(lv_hits / lv_med if lv_med else 0),
+               medal_any=any_hits, medal_any_acc=(any_hits / lv_med if lv_med else 0),
                gold_n=gold_n, gold_hit=gold_hit, gold_acc=(gold_hit / gold_n if gold_n else 0),
                levels=mm)
     if verbose:
         print(f"경기 {res['match_hit']}/{res['match_n']} = {res['match_acc']*100:.1f}%  ·  "
-              f"메달 {res['medal_hit']}/{res['medal_n']} = {res['medal_acc']*100:.1f}%  ·  "
+              f"메달 {res['medal_hit']}/{res['medal_n']} = {res['medal_acc']*100:.1f}% "
+              f"(순위무관 {res['medal_any']}/{res['medal_n']} = {res['medal_any_acc']*100:.1f}%)  ·  "
               f"금 {res['gold_hit']}/{res['gold_n']} = {res['gold_acc']*100:.1f}% ({res['levels']}체급)")
     if detail_rows:
         for x in rows:
