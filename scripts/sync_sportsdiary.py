@@ -485,10 +485,17 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
         rres = g.get("RPlayerResultNm") or ""
         # 승은 '승(한판)·승(부전)…'으로만 온다. '패(부전)'·'불참'은 이긴 쪽이 아니다
         winner = "L" if lres.startswith("승") else ("R" if rres.startswith("승") else None)
-        # 부전·불참·자리표시자가 낀 경기는 실경기가 아니다(양쪽 불참이면 올라갈 사람도 없다)
+        # 부전(자동 진출) 행 — 자리표시자(#0 불참자)·빈 자리가 끼거나 승자가 없는 '불참/불참' 행.
+        # v22 — 결과 문구만 보고 부전으로 묶지 않는다. 양쪽 다 실제 선수(번호 101+·이름 있음)이고
+        #        승자가 있으면 '승(부전)·승(기권)'도 실제 대진이다(상대 기권으로 이긴 경기).
         ph_num = any(x.isdigit() and int(x) < 101 for x in (ln, rn))
-        bye_row = bool(ph_num or "부전" in lres or "불참" in lres
-                       or "부전" in rres or "불참" in rres)
+        lname = str(g.get("LPlayerName") or (players.get(ln) or {}).get("name") or "")
+        rname = str(g.get("RPlayerName") or (players.get(rn) or {}).get("name") or "")
+        real_side = (lambda num, nm: num.isdigit() and int(num) >= 101
+                     and not _placeholder_side({"name": nm}))
+        both_real = real_side(ln, lname) and real_side(rn, rname)
+        bye_text = ("부전" in lres or "불참" in lres or "부전" in rres or "불참" in rres)
+        bye_row = bool(ph_num or not ln or not rn or (bye_text and not (both_real and winner)))
         matches.append({
             "gameNum": int(g.get("GameNum") or 0),
             "round": rnd,
@@ -977,7 +984,12 @@ def _placeholder_side(side: dict | None) -> bool:
 
 
 def _real_match(m: dict) -> bool:
-    """실제로 치른 경기인가 — 부전(자동 진출)·자리표시자 경기는 제외"""
+    """실제로 치른 경기인가 — 부전(자동 진출)·자리표시자 경기는 제외.
+
+    v22 — bye 표시가 정확해졌으므로(양쪽 실제 선수 + 승자가 있으면 bye 아님) 부전 문구는
+    실제 대진에서도 나온다. 다만 시즌 전적 집계(season_rank_stats)는 기권승을 빼는 기존 기준을
+    그대로 두기 위해 여기서는 method 문구까지 본다. 메달 판정은 이 함수 없이 bye·자리표시자로 한다.
+    """
     if not m or m.get("bye") or not m.get("winner"):
         return False
     if _placeholder_side(m.get("left")) or _placeholder_side(m.get("right")):
