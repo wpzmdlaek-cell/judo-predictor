@@ -2038,9 +2038,11 @@ function matchHasPlaceholder(m) {
   return !!(m && ((m.left && isNoShow(m.left.name)) || (m.right && isNoShow(m.right.name))));
 }
 
-/** 실제로 치른 경기인가 — 부전(자동 진출)·자리표시자 경기는 제외 */
+/** 실제로 치른 경기인가 — 자동 진출(부전) 행·자리표시자 경기는 제외.
+    v22 — 양쪽 다 실제 선수인데 상대 기권으로 '승(부전)'이 난 경기는 실제 경기다(승자 진출·패자 탈락).
+    자동 진출은 수집 단계에서 bye로 표시되므로 method 문구로 다시 걸러내지 않는다. */
 function isRealMatch(m) {
-  return !!(m && m.winner && !m.bye && !matchHasPlaceholder(m) && !/부전/.test(String(m.method || '')));
+  return !!(m && m.winner && !m.bye && !matchHasPlaceholder(m));
 }
 
 /** 오늘(한국) 날짜 YYYY-MM-DD */
@@ -2067,9 +2069,11 @@ function actualMedals(level) {
   const out = { gold: null, silver: null, bronze: [], decided: 0 };
   const matches = level.matches || [];
   // 같은 라운드·슬롯에 기록이 여러 건이면(전산망이 경기 전 자리표시자를 먼저 넣어 둔 경우)
-  // 실제로 치른 경기(양쪽 실제 선수·부전 아님)를 결승으로 본다.
+  // 실제로 치른 경기(양쪽 실제 선수·자동 진출 아님)를 결승으로 본다.
+  //  · 같은 결승 슬롯에 '승(부전)' 기록과 실제로 치른 결승(한판·기권…)이 함께 있으면 치른 결승을 고른다
   const finals = matches.filter((m) => m.round === R && !m.bye && m.winner);
-  const final = finals.find(isRealMatch)
+  const final = finals.find((m) => isRealMatch(m) && !/부전/.test(String(m.method || '')))
+    || finals.find(isRealMatch)
     || finals.find((m) => !matchHasPlaceholder(m))
     || finals[0] || null;
   const upcoming = levelUpcoming(level);
@@ -2816,9 +2820,17 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
     const rres = g.RPlayerResultNm || '';
     // 승은 '승(한판)·승(부전)…'으로만 온다. '패(부전)'·'불참'은 이긴 쪽이 아니다
     const winner = /^승/.test(lres) ? 'L' : (/^승/.test(rres) ? 'R' : null);
-    // 부전·불참·자리표시자가 낀 경기는 실경기가 아니다 (제주컵 529 -73kg R02 G18 등)
+    // 부전(자동 진출)로 볼 경기 — 자리표시자(#0 불참자)·빈 자리가 낀 행, 또는 승자가 없는 '불참/불참' 행.
+    // v22 — 결과 문구만 보고 부전으로 묶지 않는다. 양쪽 다 실제 선수(번호 101+, 이름 있음)이고 승자가 있으면
+    //   '승(부전)·승(기권)'도 실제 대진이다(상대가 기권해 이긴 경기). 예전에는 이 행까지 bye로 묶여
+    //   두 선수가 다 있는데도 '부전 진출'(회색 비활성 카드)로 뜨고 완료 경기 수에서 빠졌다(제주컵 529 -81kg 32강 등).
     const phNum = (x) => /^\d+$/.test(x) && Number(x) < 101;
-    const byeRow = !!(phNum(ln) || phNum(rn) || /부전|불참/.test(lres) || /부전|불참/.test(rres));
+    const lname = g.LPlayerName || (players[ln] || {}).name || '';
+    const rname = g.RPlayerName || (players[rn] || {}).name || '';
+    const realSide = (num, nm) => /^\d+$/.test(num) && Number(num) >= 101 && !isNoShow(nm);
+    const bothReal = realSide(ln, lname) && realSide(rn, rname);
+    const byeText = /부전|불참/.test(lres) || /부전|불참/.test(rres);
+    const byeRow = !!(phNum(ln) || phNum(rn) || !ln || !rn || (byeText && !(bothReal && winner)));
     const side = (s2, num) => ({
       num: (/^\d+$/.test(num) && Number(num) >= 101) ? parseInt(num, 10) : null,
       idx: g[s2 + 'PlayerIDX'] || (players[num] || {}).idx || '',
@@ -2885,8 +2897,10 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
   // 메달: 결승 승자 금, 패자 은, 준결승 패자 동2 — 자리표시자(불참자)가 낀 결승은 확정하지 않는다
   const medals = {};
   // 결승 자리에 자리표시자·부전 기록이 먼저 있을 수 있다 — 실제로 치른 결승을 우선한다
+  //  · 같은 결승 슬롯에 '승(부전)' 기록과 실제로 치른 결승(한판·기권…)이 함께 있으면 치른 결승을 고른다
   const finals = matches.filter((m) => m.round === rounds);
-  const final = finals.find(isRealMatch)
+  const final = finals.find((m) => isRealMatch(m) && !/부전/.test(String(m.method || '')))
+    || finals.find(isRealMatch)
     || finals.find((x) => !x.bye && !matchHasPlaceholder(x))
     || null;
   const unfinished = matches.some((m) => !m.bye && !m.winner);

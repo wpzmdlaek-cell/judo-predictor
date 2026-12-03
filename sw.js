@@ -1,10 +1,10 @@
-/* 유도 승자예측 — service worker (v21)
+/* 유도 승자예측 — service worker (v22)
    앱 셸(index.html·app.js·app.css)·데이터(JSON)는 '네트워크 우선',
    아이콘·이미지 같은 정적 자원만 '캐시 우선'.
    (네이버 인앱 브라우저가 옛 index.html·app.js를 계속 보여 주던 문제 해결) */
-const VERSION = 'judo-predictor-v21';
+const VERSION = 'judo-predictor-v22';
 const SHELL = [
-  './', './index.html', './app.css?v=21', './app.js?v=21', './manifest.json',
+  './', './index.html', './app.css?v=22', './app.js?v=22', './manifest.json',
   './assets/hero-judo.webp',
   './icons/icon-192.png', './icons/icon-512.png', './icons/favicon.svg',
 ];
