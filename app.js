@@ -1839,10 +1839,12 @@ function updateBracketEdges() {
 /** 예상 메달 — 대진표와 같은 트리에서 뽑아 상단 예상 메달과 하단 4강·결승이 어긋나지 않게 한다.
     · 진행 중·경기 전 체급: 대진표와 똑같이 이미 치른 결과(부전 포함)는 그대로 따르고 남은 경기만 예측
     · 이미 끝난 체급: 결과를 무시한 '대회 전 순수 예측'을 따로 보여 준다(확정 메달과 적중 대조용)
-    · 대회 전 기준(as-of)이 있으면 둘 다 그 대회 이전 기록만으로 계산한다 */
-function modelMedals(level, asOf) {
+    · opts.forcePre: 끝났든 진행 중이든 상관없이 '대회 전 순수 예측'을 강제한다(v19 ① 시합 전 예상)
+    · 대회 전 기준(as-of)이 있으면 그 대회 이전 기록만으로 계산한다 */
+function modelMedals(level, asOf, opts) {
   const R = level.rounds;
-  const preOnly = !!(level.completed && !levelUnfinished(level) && !levelUpcoming(level));
+  const forcePre = !!(opts && opts.forcePre);
+  const preOnly = forcePre || !!(level.completed && !levelUnfinished(level) && !levelUpcoming(level));
   const slots = buildTree(level, preOnly ? { ignoreActual: true, asOf: asOf } : { asOf: asOf });
   const final = slots[R - 1] && slots[R - 1][0];
   const g = final && final.winner;
@@ -1940,13 +1942,31 @@ function samePerson(a, b) {
   return !!(a.name && b.name && a.name === b.name);
 }
 
+/** 체급 경기가 완전히 끝났는가 — 금메달이 확정됐거나 실제 경기가 모두 끝난 상태.
+    v19 ② 진행 중 실시간 예상 섹션을 감출지 판단하는 기준 */
+function levelFinished(level, act) {
+  const a = act || actualMedals(level);
+  if (a.gold) return true;
+  // 결승 상대가 자리표시자(불참)라 금메달이 '확정'으로 잡히지 않아도
+  // 결승 승자가 있고 미진행 경기·예정일이 남아 있지 않으면 끝난 체급이다
+  const finals = (level.matches || []).filter((m) => m.round === level.rounds && !m.bye && m.winner);
+  return !!(finals.length && !levelUnfinished(level) && !levelUpcoming(level));
+}
+
+/** 3단 메달리스트 (v19)
+    · ① 시합 전 예상: 실제 결과를 무시한 '대회 전 순수 예측'
+    · ② 진행 중 실시간 예상: 이미 치른 결과는 따르고 남은 대진만 예측 — 끝난 체급에서는 숨긴다
+    · ③ 종료 후 확정: 실제 경기 결과 + ① 시합 전 예상 대비 적중 배지 */
 function renderMedals(level) {
-  const row = $('#medalRow');
+  const rowPre = $('#medalRowPre');
+  const rowLive = $('#medalRowLive');
   const arow = $('#medalRowActual');
-  row.innerHTML = '';
+  if (!rowPre || !rowLive || !arow) return;
+  rowPre.innerHTML = '';
+  rowLive.innerHTML = '';
   arow.innerHTML = '';
   const asOf = asOfFor(state.gid);
-  const pred = modelMedals(level, asOf);
+  const pre = modelMedals(level, asOf, { forcePre: true });
   const act = actualMedals(level);
 
   const chip = (icon, label, person, state) => {
@@ -1961,12 +1981,35 @@ function renderMedals(level) {
     return c;
   };
 
-  row.appendChild(chip('🥇', '금', pred.gold));
-  row.appendChild(chip('🥈', '은', pred.silver));
-  row.appendChild(chip('🥉', '동', pred.bronze[0]));
-  row.appendChild(chip('🥉', '동', pred.bronze[1]));
+  const paint = (row, m, st) => {
+    row.appendChild(chip('🥇', '금', m.gold, st && st.gold));
+    row.appendChild(chip('🥈', '은', m.silver, st && st.silver));
+    row.appendChild(chip('🥉', '동', m.bronze[0], st && st.bronze && st.bronze[0]));
+    row.appendChild(chip('🥉', '동', m.bronze[1], st && st.bronze && st.bronze[1]));
+  };
 
-  // 확정 메달 — 아무것도 확정되지 않았으면 안내 문구 한 줄
+  // ① 시합 전 예상 — 대회 전 기록만으로 계산한 순수 예측
+  paint(rowPre, pre);
+  const preBasis = $('#medalPreBasis');
+  if (preBasis) preBasis.textContent = '대회 전 순수 예측'
+    + (asOf ? ` · ${dateLabel(asOf.sdate)} 이전 기록 기준` : '');
+
+  // ② 진행 중 실시간 예상 — 끝난 체급에서는 섹션 자체를 감춘다
+  const finished = levelFinished(level, act);
+  const secLive = $('#medalSecLive');
+  if (secLive) secLive.classList.toggle('hidden', finished);
+  if (!finished) {
+    paint(rowLive, modelMedals(level, asOf));
+    const started = (level.matches || []).some((m) => m.winner && !m.bye && !matchHasPlaceholder(m));
+    const liveBasis = $('#medalLiveBasis');
+    if (liveBasis) {
+      liveBasis.textContent = started
+        ? '실제 경기 결과 반영 · 남은 대진 실시간 예측'
+        : '경기 시작 전 · 시합 전 예상과 동일';
+    }
+  }
+
+  // ③ 종료 후 확정 — ① 시합 전 예상과 대조해 적중 배지
   let hits = 0;
   if (!act.decided) {
     arow.innerHTML = '<p class="none-txt">아직 확정된 메달이 없습니다 (경기 전·진행 중)</p>';
@@ -1975,22 +2018,19 @@ function renderMedals(level) {
       if (!a) return 'pending';
       return samePerson(p, a) ? 'hit' : 'miss';
     };
-    const g = stateOf(pred.gold, act.gold);
-    const s = stateOf(pred.silver, act.silver);
-    const b1 = stateOf(pred.bronze[0], act.bronze[0]);
-    const b2 = stateOf(pred.bronze[1], act.bronze[1]);
+    const g = stateOf(pre.gold, act.gold);
+    const s = stateOf(pre.silver, act.silver);
+    const b1 = stateOf(pre.bronze[0], act.bronze[0]);
+    const b2 = stateOf(pre.bronze[1], act.bronze[1]);
     [g, s, b1, b2].forEach((x) => { if (x === 'hit') hits += 1; });
     // 결선은 치렀는데 상대가 불참(자리표시자)이면 '경기 전'이 아니라 '—'
     const finalPlayed = (level.matches || []).some((m) => m.round === level.rounds && !m.bye && m.winner);
-    arow.appendChild(chip('🥇', '금', act.gold, g));
-    arow.appendChild(chip('🥈', '은', act.silver || (finalPlayed ? { name: '—' } : null), s));
-    arow.appendChild(chip('🥉', '동', act.bronze[0], b1));
-    arow.appendChild(chip('🥉', '동', act.bronze[1], b2));
+    paint(arow, { gold: act.gold, silver: act.silver || (finalPlayed ? { name: '—' } : null), bronze: act.bronze },
+      { gold: g, silver: s, bronze: [b1, b2] });
   }
-  $('#medalBasis').textContent = (pred.preOnly ? '모델 예측 · 결과 미반영' : '대진표 예측과 동일')
-    + (asOf ? ` · ${dateLabel(asOf.sdate)} 이전 기준` : '');
-  $('#medalActualBasis').textContent = act.decided
-    ? `실제 결과 · ${act.decided}/4 확정 · 예상 적중 ${hits}`
+  const actBasis = $('#medalActualBasis');
+  if (actBasis) actBasis.textContent = act.decided
+    ? `실제 결과 · ${act.decided}/4 확정 · 시합 전 예상 적중 ${hits}`
     : '실제 경기 결과';
 }
 

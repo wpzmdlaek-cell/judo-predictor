@@ -758,6 +758,16 @@ select, input { font: inherit; color: inherit; }
 
 /* ---------- 확정 메달리스트 (v9) ---------- */
 .medal-sep { height: 1px; background: var(--line); margin: 12px 0 10px; }
+/* v19 — 시합 전 · 진행 중 · 종료 후 3단 메달리스트 */
+.medal-sec + .medal-sec { margin-top: 13px; padding-top: 13px; border-top: 1px solid var(--line); }
+.medal-sec > .card-h { margin-bottom: 9px; }
+.medal-no {
+  align-self: center; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 16px; height: 16px; border-radius: 50%; font-size: 9.5px; font-weight: 900; line-height: 1;
+  background: #14304e; color: #9ad4ff; border: 1px solid #2b527a;
+}
+.medal-sec.live-on .medal-no { background: #1c4a33; color: #86efac; border-color: #2f7a52; }
+.medal-sec.done-on .medal-no { background: #4a3a14; color: #fcd34d; border-color: #7a5f2f; }
 .medal-chip.pending { opacity: .55; border-style: dashed; }
 .medal-chip .hit, .medal-chip .miss {
   display: inline-block; margin-top: 4px; font-size: 9px; font-weight: 800;

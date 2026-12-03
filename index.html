@@ -18,7 +18,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="app-version" content="18">
 <link rel="preload" as="image" href="assets/hero-judo.webp" fetchpriority="high">
-<link rel="stylesheet" href="app.css?v=18">
+<link rel="stylesheet" href="app.css?v=19">
 </head>
 <body>
 <div id="app">
@@ -26,7 +26,7 @@
     <div class="brand" id="brandHome" role="button" tabindex="0" aria-label="대문으로 이동">
       <span class="logo" aria-hidden="true">🥋</span>
       <div class="brand-txt">
-        <h1>유도 승자예측 <span id="appVer" class="ver">v18</span></h1>
+        <h1>유도 승자예측 <span id="appVer" class="ver">v19</span></h1>
         <p id="syncline">전산망 동기화 중…</p>
       </div>
     </div>
@@ -43,7 +43,7 @@
         <div class="hero-shade" aria-hidden="true"></div>
         <div class="hero-inner">
           <span class="hero-kicker">JUDO WINNER PREDICTION</span>
-          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v18</span></h2>
+          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v19</span></h2>
           <p class="hero-sub">전산망 전적·기술 데이터로 승부를 읽습니다</p>
           <div class="hero-badges">
             <span class="hbadge live"><i aria-hidden="true"></i>실시간 동기화</span>
@@ -207,11 +207,18 @@
 
       <div id="bracketBody" class="hidden">
         <div class="bracket-summary card">
-          <h2 class="card-h">예상 메달리스트 <span class="hint" id="medalBasis">모델 예측</span></h2>
-          <div id="medalRow" class="medal-row"></div>
-          <div class="medal-sep"></div>
-          <h2 class="card-h">확정 메달리스트 <span class="hint" id="medalActualBasis">실제 경기 결과</span></h2>
-          <div id="medalRowActual" class="medal-row"></div>
+          <section class="medal-sec" id="medalSecPre">
+            <h2 class="card-h"><span class="medal-no">1</span>시합 전 예상 메달리스트 <span class="hint" id="medalPreBasis">대회 전 순수 예측</span></h2>
+            <div id="medalRowPre" class="medal-row"></div>
+          </section>
+          <section class="medal-sec" id="medalSecLive">
+            <h2 class="card-h"><span class="medal-no">2</span>진행 중 실시간 예상 <span class="hint" id="medalLiveBasis">실제 결과 반영</span></h2>
+            <div id="medalRowLive" class="medal-row"></div>
+          </section>
+          <section class="medal-sec" id="medalSecActual">
+            <h2 class="card-h"><span class="medal-no">3</span>종료 후 확정 메달리스트 <span class="hint" id="medalActualBasis">실제 경기 결과</span></h2>
+            <div id="medalRowActual" class="medal-row"></div>
+          </section>
         </div>
         <div class="bracket-nav">
           <div class="round-nav" id="roundNav" aria-label="라운드 빠른 이동"></div>
@@ -263,6 +270,6 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script src="app.js?v=18"></script>
+<script src="app.js?v=19"></script>
 </body>
 </html>
