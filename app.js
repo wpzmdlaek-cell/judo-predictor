@@ -18,7 +18,7 @@ const DATA = {
 };
 
 const state = {
-  tab: 'matchup',
+  tab: 'home',
   A: null,
   B: null,
   pickSide: 'A',
@@ -94,6 +94,20 @@ async function loadCore() {
   const live = LIVE.lastAt ? ` · 실시간 확인 ${hhmm(LIVE.lastAt)}` : '';
   $('#syncline').textContent =
     `전산망 동기화 ${when} · 대회 ${meta.counts.tournaments} · 경기 ${meta.counts.matches.toLocaleString()}${live}`;
+  renderHomeBadges();
+}
+
+/* 대문 히어로 배지 — 실시간 동기화 시각·대회 수·경기 수 */
+function renderHomeBadges() {
+  const c = DATA.meta && DATA.meta.counts;
+  if (!c) return;
+  const tour = $('#hTour'), match = $('#hMatch'), live = $('.hbadge.live'), pl = $('#hPlayers');
+  if (tour) tour.textContent = c.tournaments;
+  if (match) match.textContent = Number(c.matches).toLocaleString();
+  if (pl) pl.textContent = Number(c.players || 0).toLocaleString();
+  if (live && DATA.meta.updatedAt) {
+    live.title = `전산망 동기화 ${String(DATA.meta.updatedAt).replace('T', ' ').slice(5, 16)}`;
+  }
 }
 
 async function getDetail(idx) {
@@ -640,6 +654,7 @@ function setTabUI(name) {
 function showTab(name) {
   setTabUI(name);
   window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (name === 'home') { renderHomeBadges(); return; }
   if (name === 'bracket') renderBracketTab();
   if (name === 'db') renderDb();
   // 1:1로 돌아올 때는 화면을 그대로 두지 않고 지금 기준(대회 전/오늘)으로 다시 계산한다
@@ -732,7 +747,7 @@ async function applySnapshot(st, req) {
       await openPlayer(wantModal.idx, { fromPop: true });
       if (req !== popReq) return;
     }
-  } else {
+  } else if (state.tab === 'matchup') {
     await runMatchup();
     if (req !== popReq) return;
   }
@@ -2758,6 +2773,16 @@ function bind() {
       setTab(b.dataset.tab);
     };
   });
+  // 대문(홈) — 카테고리 카드·상단 로고로 이동
+  const goHome = () => setTab('home');
+  $$('#tab-home .home-card').forEach((c) => { c.onclick = () => setTab(c.dataset.go); });
+  const brand = $('#brandHome');
+  if (brand) {
+    brand.onclick = goHome;
+    brand.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goHome(); }
+    };
+  }
   $('#pickA').onclick = () => openPicker('A');
   $('#pickB').onclick = () => openPicker('B');
   $('#asofOn').onclick = () => {

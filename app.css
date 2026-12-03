@@ -550,6 +550,109 @@ select, input { font: inherit; color: inherit; }
 .pk .rr { margin-left: auto; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .pk .tag { font-size: 9px; padding: 1px 5px; border-radius: 4px; background: #1b2a42; color: var(--muted); }
 
+/* ---------- home (대문) ---------- */
+.home-panel { animation: homeIn .26s ease; }
+@keyframes homeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.hero {
+  position: relative; overflow: hidden; isolation: isolate;
+  margin-top: 2px;
+  border-radius: 20px; border: 1px solid #1b2a44;
+  background: #0b1220;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .5), inset 0 1px 0 rgba(255, 255, 255, .05);
+}
+.hero-img {
+  display: block; width: 100%; height: 288px;
+  object-fit: cover; object-position: 52% 44%;
+}
+.hero-shade {
+  position: absolute; inset: 0; pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(7, 12, 22, .10) 0%, rgba(7, 12, 22, .04) 34%, rgba(7, 12, 22, .74) 74%, rgba(7, 12, 22, .97) 100%),
+    linear-gradient(90deg, rgba(7, 12, 22, .72) 0%, rgba(7, 12, 22, .12) 58%, rgba(7, 12, 22, 0) 100%);
+}
+.hero-inner { position: absolute; left: 0; right: 0; bottom: 0; padding: 0 14px 13px; }
+.hero-kicker {
+  display: block; font-size: 8.5px; font-weight: 800; letter-spacing: .17em;
+  color: #7dd3fc; opacity: .92;
+}
+.hero-title {
+  margin: 3px 0 2px; font-size: 21px; letter-spacing: -.035em; color: #fff;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, .65);
+  display: flex; align-items: center; gap: 6px;
+}
+.hero-ver {
+  font-size: 9px; font-weight: 800; letter-spacing: 0; padding: 2px 6px; border-radius: 6px;
+  color: #7dd3fc; background: rgba(56, 189, 248, .16); border: 1px solid rgba(56, 189, 248, .32);
+  text-shadow: none;
+}
+.hero-sub { margin: 0 0 10px; font-size: 11px; font-weight: 600; color: #c6d4e8; text-shadow: 0 1px 8px rgba(0, 0, 0, .7); }
+.hero-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.hbadge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 9px; border-radius: 999px;
+  font-size: 10px; font-weight: 800; color: #d3e2f7;
+  background: rgba(10, 20, 36, .74); border: 1px solid rgba(56, 189, 248, .22);
+  backdrop-filter: blur(6px);
+}
+.hbadge b { color: #fff; font-variant-numeric: tabular-nums; }
+.hbadge.live { color: #a7f3d0; border-color: rgba(52, 211, 153, .34); background: rgba(8, 30, 26, .62); }
+.hbadge.live i {
+  width: 6px; height: 6px; border-radius: 50%; background: #34d399;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, .18); animation: hbPulse 2.2s ease-in-out infinite;
+}
+@keyframes hbPulse { 50% { opacity: .3; } }
+
+.home-cheer {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  margin: 12px 0; padding: 8px 12px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 800; letter-spacing: -.012em; color: #e2ecfb;
+  background: linear-gradient(90deg, rgba(56, 189, 248, .12), rgba(246, 196, 69, .09) 55%, rgba(251, 113, 133, .12));
+  border: 1px solid rgba(125, 211, 252, .20);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.home-cheer span { font-size: 14px; flex: none; }
+
+.home-cards { display: grid; gap: 11px; }
+.home-card {
+  position: relative; overflow: hidden;
+  display: grid; grid-template-columns: 46px minmax(0, 1fr) 14px; align-items: center; gap: 12px;
+  width: 100%; text-align: left; padding: 17px 14px 17px 17px;
+  border-radius: 18px; border: 1px solid var(--line);
+  background: linear-gradient(150deg, #13203592, #0b1524 72%), linear-gradient(180deg, #131f34, #0c1524);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .34), inset 0 1px 0 rgba(255, 255, 255, .05);
+  transition: transform .14s ease, border-color .14s ease;
+}
+.home-card::before {
+  content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0;
+  background: var(--hc);
+}
+.home-card::after {
+  content: ""; position: absolute; right: -44px; top: -56px; width: 150px; height: 150px; border-radius: 50%;
+  background: radial-gradient(circle, var(--hc-glow), transparent 70%); pointer-events: none;
+}
+.home-card:active { transform: scale(.985); border-color: #2b3f5f; }
+.hc-a { --hc: #38bdf8; --hc-glow: rgba(56, 189, 248, .22); }
+.hc-b { --hc: #f6c445; --hc-glow: rgba(246, 196, 69, .20); }
+.hc-c { --hc: #34d399; --hc-glow: rgba(52, 211, 153, .20); }
+.hc-ico {
+  position: relative; z-index: 1;
+  width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; font-size: 22px;
+  background: linear-gradient(150deg, #1c2c47, #0e1828); border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .07);
+}
+.hc-txt { position: relative; z-index: 1; min-width: 0; display: grid; gap: 3px; }
+.hc-txt strong { font-size: 15.5px; letter-spacing: -.025em; color: #f1f6ff; }
+.hc-txt span { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hc-arrow { position: relative; z-index: 1; font-size: 20px; font-weight: 700; color: var(--dim); line-height: 1; }
+
+.home-foot {
+  margin: 14px 0 0; text-align: center; font-size: 10.5px; font-weight: 600;
+  color: #5f7391; letter-spacing: -.01em;
+}
+.home-foot b { color: #8ea1c0; font-weight: 800; }
+
 /* ---------- PC ---------- */
 @media (min-width: 900px) {
   #app { padding: 0 22px 40px; }
@@ -577,6 +680,16 @@ select, input { font: inherit; color: inherit; }
   .gauge-nums { font-size: 34px; }
   .round-col { width: 214px; }
   .db-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hero-img { height: 330px; object-position: 50% 44%; }
+  .hero-inner { padding: 0 26px 22px; }
+  .hero-title { font-size: 30px; }
+  .hero-sub { font-size: 13px; }
+  .home-cheer { font-size: 14px; padding: 10px 16px; }
+  .home-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .home-card { grid-template-columns: 50px minmax(0, 1fr); grid-template-rows: auto auto; padding: 18px; }
+  .home-card .hc-arrow { display: none; }
+  .hc-txt strong { font-size: 16.5px; }
+  .hc-txt span { white-space: normal; line-height: 1.4; }
 }
 @media (max-width: 359px) {
   .pick-name { font-size: 15px; }
