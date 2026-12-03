@@ -2875,7 +2875,14 @@ async function runLiveSync(job, seq) {
     LIVE_SYNC.checkingKey = '';
     if (state.tab === 'bracket' && currentLiveKey() === job.key) {
       renderLiveSyncBadge();
+      // renderBracket()는 가로 스크롤을 0으로 되돌린다 — 자동 갱신이 보던 라운드를 튕기지 않게 위치를 살린다
+      const scroller = $('#bracketScroll');
+      const keepX = scroller ? Math.round(scroller.scrollLeft) : 0;
       await drawBracket();                            // 최신 경기 결과·확정/예상 메달로 부드럽게 교체
+      if (scroller && state.tab === 'bracket' && currentLiveKey() === job.key) {
+        scroller.scrollLeft = keepX;
+        updateBracketEdges();
+      }
     }
     if (seq === LIVE_SYNC.seq) renderLiveSyncBadge();
   } catch (e) {
