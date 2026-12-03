@@ -47,6 +47,8 @@ GitHub Actions(`.github/workflows/sync.yml`)가 **30분마다** 진행 중 대�
 
 ```bash
 python3 scripts/v22_bye_check.py     # 데이터 불변식·buildLiveLevel·대진표 배지·메달 회귀
+python3 scripts/v22_local_check.py   # 로컬 화면(390×844) 배지 확인
+python3 scripts/v22_live_check.py    # 라이브 화면 확인 + downloads/judo_v22_bye_fix.png
 python3 scripts/predict_test.py      # 계산식 회귀(전체 통과)
 ```
 
