@@ -54,6 +54,46 @@ const shortT = (t, n = 22) => {
 };
 const logistic = (x) => 1 / (1 + Math.exp(-x));
 
+/* ---------------------------------------------------------------- v21 계산 캐시 (체급 전환 속도)
+   체급을 바꿀 때마다 대진표(① 시합 전 예상 · ② 진행 중 예상)와 메달 카드가 '같은 경기'의
+   승률을 서너 번씩 다시 계산하고 있었다. 아래 캐시로 한 번만 계산해 재사용한다.
+   · 열쇠에 as-of(대회 전 기준)와 상세 JSON 로딩 여부를 넣는다 — 상세가 늦게 도착해도
+     '상세 없음'일 때 계산한 값이 굳지 않는다.
+   · 레벨·상세 객체는 WeakMap 열쇠다 — 전산망 동기화로 새 객체가 되면 저절로 비워진다.
+   · loadCore()(수동 ↻)에서 resetMemo()로 전부 비운다. */
+let MEMO = newMemo();
+function newMemo() {
+  return {
+    tourStart: new Map(),     // gid -> 대회 시작일
+    date: new Map(),          // 'YYYY-MM-DD' -> Date.parse(ms)
+    medalDate: new WeakMap(), // 입상 항목 -> 대회 날짜
+    elite: new WeakMap(),     // 입상·성적 항목 -> 반영할 전국 엘리트 대회 or null
+    form: new WeakMap(),      // 상세 -> Map(asOfKey -> 최근 입상 점수)
+    recent: new WeakMap(),    // 상세 -> Map(asOfKey -> 최근 1년 전적)
+    view: new Map(),          // `${idx}|asOf|상세여부` -> asOfView()
+    pa: new Map(),            // `${a}|${b}|asOf|상세여부` -> 예측 승률(pA)
+    tree: new WeakMap(),      // 대진 레벨 -> Map(모드|asOf -> slots)
+  };
+}
+function resetMemo() {
+  MEMO = newMemo();
+  ELITE_MAP = null;
+}
+const asOfKeyOf = (asOf) => (asOf && asOf.sdate ? `${asOf.gid || ''}@${asOf.sdate}` : '');
+function memoMap(store, key) {
+  let m = store.get(key);
+  if (!m) { m = new Map(); store.set(key, m); }
+  return m;
+}
+/** 'YYYY-MM-DD' 파싱 — 같은 날짜 문자열을 수천 번 다시 파싱하지 않는다 */
+function parseDay(s) {
+  const str = String(s || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) return NaN;
+  let v = MEMO.date.get(str);
+  if (v == null) { v = Date.parse(str + 'T00:00:00+09:00'); MEMO.date.set(str, v); }
+  return v;
+}
+
 function toast(msg, ms = 2200) {
   const t = $('#toast');
   t.textContent = msg;
@@ -89,6 +129,7 @@ async function loadCore() {
   DATA.rankings = rankings;
   DATA.tIndex = {};
   tours.forEach((t) => { DATA.tIndex[t.id] = t; });
+  resetMemo();                 // v21 — 데이터를 새로 읽었으니 계산 캐시를 비운다
   computeNameCounts();
   updateSyncline();
   renderHomeBadges();
@@ -358,6 +399,13 @@ function eliteTournamentByName(name) {
 /** 입상 기록이 최근 입상 점수에 반영되는지 — 반영되면 그 대회, 아니면 null */
 function eliteTournamentOf(item) {
   if (!item) return null;
+  const hit = MEMO.elite.get(item);
+  if (hit !== undefined) return hit;
+  const v = eliteTournamentOfRaw(item);
+  MEMO.elite.set(item, v);
+  return v;
+}
+function eliteTournamentOfRaw(item) {
   const t = item.g ? (DATA.tIndex || {})[item.g] : eliteTournamentByName(item.n);
   if (t) {
     if (!isEliteTournament(t)) return null;
@@ -374,7 +422,7 @@ function eliteTournamentOf(item) {
     과거 전국대회 입상도 누락되지 않게 하되 최신 성적의 변별력을 키운다. */
 function recency(dateStr, now = Date.now()) {
   if (!dateStr) return MODEL.recency[2];
-  const t = Date.parse(dateStr + 'T00:00:00+09:00');
+  const t = parseDay(dateStr);
   if (isNaN(t)) return MODEL.recency[2];
   const days = (now - t) / 86400000;
   if (days <= 365) return MODEL.recency[0];
@@ -401,8 +449,18 @@ function lowerDivision(medalDiv, nowDiv) {
 /** 최근 입상 점수 — 전국 엘리트 대회 입상만 반영, 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다)
     asOf(대회 전 기준)가 있으면 그 대회 시작일을 '지금'으로 놓고 최근성을 계산한다. */
 function formScore(detail, asOf) {
+  if (!detail || !detail.i) return formScoreRaw(detail, asOf);
+  const m = memoMap(MEMO.form, detail);
+  const k = asOfKeyOf(asOf);
+  const hit = m.get(k);
+  if (hit) return hit;
+  const v = formScoreRaw(detail, asOf);
+  m.set(k, v);
+  return v;
+}
+function formScoreRaw(detail, asOf) {
   let pts = 0, n = 0, gold = 0, silver = 0, bronze = 0, dropped = 0, demoted = 0;
-  const now = asOf && asOf.sdate ? Date.parse(asOf.sdate + 'T00:00:00+09:00') : Date.now();
+  const now = asOf && asOf.sdate ? parseDay(asOf.sdate) : Date.now();
   const nowDiv = (detail && DATA.players[detail.i] && DATA.players[detail.i].div) || (detail && detail.div) || '';
   const divW = (m) => {
     if (!lowerDivision(m.d, nowDiv)) return 1;
@@ -503,9 +561,13 @@ function lrBar(detail) {
 
 /** 대회 시작일(첫 경기일) — 없으면 마지막 경기일 */
 function tourStart(gid) {
+  const k = String(gid || '');
+  const hit = MEMO.tourStart.get(k);
+  if (hit != null) return hit;
   const t = (DATA.tIndex || {})[gid];
-  if (!t) return '';
-  return String(t.sdate || t.lastGameDay || '').slice(0, 10);
+  const v = t ? String(t.sdate || t.lastGameDay || '').slice(0, 10) : '';
+  MEMO.tourStart.set(k, v);
+  return v;
 }
 
 /** 대회 ID → as-of 컨텍스트 */
@@ -553,20 +615,37 @@ function medalTally(list, year) {
 /** 입상 기록의 대회 날짜 — gid 우선, 없으면 대회명, 그것도 없으면 연도 말 */
 function medalDate(m) {
   if (!m) return '';
-  if (m.g && DATA.tIndex[m.g]) return tourStart(m.g);
-  if (m.n) {
+  const hit = MEMO.medalDate.get(m);
+  if (hit != null) return hit;
+  let v = '';
+  if (m.g && DATA.tIndex[m.g]) v = tourStart(m.g);
+  else if (m.n) {
     const t = (DATA.tournaments || []).find((x) => x.name === m.n);
-    if (t) return tourStart(t.id);
-    const map = (ELITE_MAP && ELITE_MAP.map) || {};
-    const e = Object.keys(map).map((k) => map[k]).find((x) => x.name === m.n);
-    if (e) return tourStart(e.id);
+    if (t) v = tourStart(t.id);
+    if (!v) {
+      const e = eliteTournamentByName(m.n);   // 수집 목록에 없는 과거 대회(이름 규칙) — ELITE_MAP를 채우며 찾는다
+      if (e) v = tourStart(e.id);
+    }
   }
-  return m.y ? `${m.y}-12-31` : '';
+  if (!v) v = m.y ? `${m.y}-12-31` : '';
+  MEMO.medalDate.set(m, v);
+  return v;
 }
 
 /** as-of 시점의 선수 뷰(전적·입상·맞대결을 그 대회 이전 기록만으로)
     detail을 넘기면 그것을 쓴다(테스트·대진표처럼 DATA.details 밖에서 계산할 때). */
 function asOfView(idx, asOf, detail) {
+  // 밖에서 넘긴 상세(테스트 등)는 캐시하지 않는다
+  if (detail && detail !== DATA.details[idx]) return asOfViewRaw(idx, asOf, detail);
+  const d = DATA.details[idx] || null;
+  const key = `${idx}|${asOfKeyOf(asOf)}|${d ? 1 : 0}`;
+  const hit = MEMO.view.get(key);
+  if (hit) return hit;
+  const v = asOfViewRaw(idx, asOf, detail);
+  MEMO.view.set(key, v);
+  return v;
+}
+function asOfViewRaw(idx, asOf, detail) {
   const p = pIdx(idx) || {};
   const d = detail || DATA.details[idx] || null;
   if (!asOf) return { p: p, detail: d, asOf: false };
@@ -605,14 +684,24 @@ function asOfView(idx, asOf, detail) {
    tours([[gid, 승, 패, 입상코드], …])에서 as-of 기준 1년 이내 대회만 골라
    베이즈 보정 승률을 낸다. 최근 1년 경기가 없으면 null(비교 항목에서 제외). */
 function recentRecord(detail, asOf, days) {
-  const now = asOf && asOf.sdate ? Date.parse(asOf.sdate + 'T00:00:00+09:00') : Date.now();
+  if (!detail || !detail.i) return recentRecordRaw(detail, asOf, days);
+  const m = memoMap(MEMO.recent, detail);
+  const k = `${asOfKeyOf(asOf)}|${days || 365}`;
+  const hit = m.get(k);
+  if (hit !== undefined) return hit;
+  const v = recentRecordRaw(detail, asOf, days);
+  m.set(k, v);
+  return v;
+}
+function recentRecordRaw(detail, asOf, days) {
+  const now = asOf && asOf.sdate ? parseDay(asOf.sdate) : Date.now();
   const win = (days || 365) * 86400000;
   let w = 0, l = 0, n = 0;
   for (const r of ((detail && detail.tours) || [])) {
     const gid = r[0];
     const start = tourStart(gid);
     if (!beforeAsOf(gid, start, asOf)) continue;
-    const t = Date.parse(start);
+    const t = parseDay(start);
     if (isNaN(t) || now - t > win) continue;
     w += r[1] || 0; l += r[2] || 0; n += 1;
   }
@@ -762,7 +851,12 @@ function fmtMedals(f) {
  * 상세 JSON은 drawBracket()에서 미리 로드해 DATA.details 캐시에 들어 있으므로 동기 호출이 가능하다.
  */
 function predictPA(aIdx, bIdx, asOf) {
+  // 같은 대진의 승률을 대진표·① 시합 전 예상·② 진행 중 예상이 세 번 계산하지 않게 한 번만 계산한다
+  const key = `${aIdx}|${bIdx}|${asOfKeyOf(asOf)}|${DATA.details[aIdx] ? 1 : 0}${DATA.details[bIdx] ? 1 : 0}`;
+  const hit = MEMO.pa.get(key);
+  if (hit != null) return hit;
   const r = predict(aIdx, bIdx, DATA.details[aIdx] || null, DATA.details[bIdx] || null, asOf);
+  MEMO.pa.set(key, r.pA);
   return r.pA;
 }
 
@@ -1683,6 +1777,13 @@ async function drawBracketNow() {
 
 function buildTree(level, opts) {
   const ignoreActual = !!(opts && opts.ignoreActual);
+  const asOf = (opts && opts.asOf) || null;
+  // v21 — 같은 체급·같은 기준(결과 무시/대회 전 as-of)의 트리는 한 번만 만든다.
+  //   대진표(renderBracket)·① 시합 전 예상·② 진행 중 예상이 같은 트리를 함께 쓴다.
+  const treeMemo = memoMap(MEMO.tree, level);
+  const treeKey = (ignoreActual ? 'pre' : 'live') + '|' + asOfKeyOf(asOf);
+  const cached = treeMemo.get(treeKey);
+  if (cached) return cached;
   const R = level.rounds;
   const slots = [];
   for (let r = 1; r <= R; r++) slots.push(new Array(level.bracketSize >> r).fill(null));
@@ -1733,7 +1834,7 @@ function buildTree(level, opts) {
         s.pred = { decided: true, actual: true, p: null };
       } else if (s.left && s.right) {
         // 1:1 매치업 예측 엔진과 동일한 함수 — 예측 승자·승률이 소수점 반올림까지 일치한다
-        const p = predictPA(s.left, s.right, opts && opts.asOf);
+        const p = predictPA(s.left, s.right, asOf);
         winnerIdx = p >= 0.5 ? s.left : s.right;
         s.pred = { decided: false, actual: false, p, pA: p };
       } else if (s.left || s.right) {
@@ -1752,6 +1853,7 @@ function buildTree(level, opts) {
       }
     }
   }
+  treeMemo.set(treeKey, slots);
   return slots;
 }
 
@@ -2627,8 +2729,11 @@ function hhmmss(ms) {
    · seq 토큰: 체급을 빠르게 바꿔도 늦게 도착한 이전 체급 응답이 새 화면을 덮지 않는다 */
 const LIVE_SYNC = {
   seq: 0,
-  throttleMs: 6000,
+  throttleMs: 6000,     // 짧은 연속 탭 전환을 막는 최소 간격
+  freshMs: 60000,       // 방금(1분 안에) 성공적으로 받아온 체급은 다시 부르지 않는다
   checkingKey: '',
+  skipKey: '',          // v21 — 경기 종료·경기 전이라 자동 확인을 건너뛴 체급
+  skipWhy: '',          // 'finished' | 'upcoming'
   attemptByKey: Object.create(null),   // key -> 마지막 요청 시각(ms)
   doneByKey: Object.create(null),      // key -> 마지막 성공 시각(ms)
   errByKey: Object.create(null),       // key -> 실패 사유
@@ -2816,6 +2921,64 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
   };
 }
 
+/** 대진 레벨 객체 찾기 — 실시간으로 받은 것 우선, 없으면 저장된 대진 JSON */
+function findLevel(gid, divCode, levelCode) {
+  const key = liveKeyOf(gid, divCode, levelCode);
+  if (DATA.liveLevels[key]) return DATA.liveLevels[key];
+  const br = DATA.brackets[`${gid}/${divCode}`] || DATA.brackets[String(gid)];
+  const div = br ? (br.divisions ? br.divisions.find((d) => d.code === divCode)
+    : (br.division && br.division.code === divCode ? br.division : null)) : null;
+  return (div && div.levels ? div.levels.find((l) => l.levelCode === levelCode) : null) || null;
+}
+
+/** 지금 화면의 체급을 로컬 데이터로 찾는다 */
+function localLevelInfo() {
+  const t = DATA.tIndex[state.gid];
+  const dv = t && t.divisions[state.divisionIdx];
+  if (!dv || !state.levelCode) return null;
+  const lvMeta = dv.levels.find((l) => l.code === state.levelCode) || null;
+  return { lvMeta: lvMeta, level: findLevel(state.gid, dv.code, state.levelCode), key: currentLiveKey() };
+}
+
+/** 이 체급은 자동으로 전산망을 다시 볼 필요가 없다 — 이미 끝났거나(금메달 확정·미진행 경기 없음)
+    아직 경기 전인 체급. v21: 끝난 체급을 열 때마다 5개 API를 부르며 '⟳ 전산망 확인 중…'을
+    띄우고 화면을 다시 그리던 것을 멈춘다. 수동 ⟳ 은 언제든 강제로 최신을 확인한다. */
+function liveSyncUnneeded() {
+  const info = localLevelInfo();
+  if (!info) return '';
+  const level = info.level;
+  const lvMeta = info.lvMeta;
+  if (level && (level.matches || []).length) {
+    if (levelUpcoming(level)) return 'upcoming';
+    // 금메달이 정해졌어도 3·4위전 같은 미진행 경기가 남았으면 '진행 중'이므로 확인한다.
+    // 체급 색인(lvMeta)이 '종료'가 아니면(경기 수가 낡았거나 진행 중으로 남아 있으면)
+    // 상태 줄과 배지가 어긋나므로 한 번은 받아와 색인을 맞춘다.
+    if (!levelUnfinished(level) && levelFinished(level)
+      && (!lvMeta || (lvMeta.completed && lvMeta.matches > 0))) return 'finished';
+    return '';
+  }
+  // 대진 JSON을 아직 못 읽었을 때는 체급 색인(lvMeta)으로만 보수적으로 판단한다
+  // — 색인이 '종료'이고 경기일이 지났으면 끝난 체급으로 본다
+  if (lvMeta && lvMeta.completed && lvMeta.matches > 0) {
+    const day = String(lvMeta.day || '').slice(0, 10);
+    if (!day || day <= todayStr()) return 'finished';
+  }
+  return '';
+}
+
+/** 체급 데이터의 내용 지문 — 전산망에서 받아온 결과가 화면과 같은지 비교해 불필요한 재그리기를 막는다 */
+function levelSig(level) {
+  if (!level) return '';
+  const ms = (level.matches || []).map((m) => `${m.round}.${m.matchIndex}:${m.winner || ''}:${m.bye ? 'b' : ''}`
+    + `:${(m.left && m.left.idx) || ''}/${(m.right && m.right.idx) || ''}`
+    + `:${(m.left && m.left.jumsu) || ''}/${(m.right && m.right.jumsu) || ''}`);
+  const med = level.medals || {};
+  return [level.completed ? 1 : 0, level.playerCount || 0, (level.players || []).length,
+    (med.gold && (med.gold.idx || med.gold.name)) || '',
+    (med.silver && (med.silver.idx || med.silver.name)) || '',
+    ms.join('|')].join('#');
+}
+
 /** 대회·종별·체급 하나를 전산망에서 지금 다시 받아 온다 */
 async function fetchLiveLevel(gid, div, levelCode) {
   const catalog = await sdPost('/ajax/judo_OS/Management/LevelInfo_sum_NowGame_day.ashx',
@@ -2881,6 +3044,14 @@ function liveBadgeInfo() {
     return { cls: 'ok', txt: `● ${fresh ? '방금 ' : ''}전산망 동기화 (${hhmmss(done)})`,
       title: `마지막 전산망 동기화 ${hhmmss(done)}` };
   }
+  // v21 — 끝난(또는 경기 전) 체급은 자동 확인을 건너뛰고 저장 데이터로 그대로 그린다
+  if (LIVE_SYNC.skipKey === key) {
+    const up = LIVE_SYNC.skipWhy === 'upcoming';
+    return { cls: 'ok', txt: up ? '● 경기 전 · 저장 데이터' : '● 이미 끝난 체급 · 저장 데이터',
+      title: up
+        ? '아직 경기 전인 체급이라 전산망 자동 확인을 건너뜁니다 · ⟳ 를 누르면 지금 확인합니다'
+        : '이미 끝난 체급이라 전산망 자동 확인을 건너뜁니다 · ⟳ 를 누르면 지금 확인합니다' };
+  }
   const err = LIVE_SYNC.errByKey[key];
   if (err) return { cls: 'err', txt: '전산망 확인 실패 · 저장 데이터', title: err };
   return null;
@@ -2917,6 +3088,7 @@ async function syncLevelNow(gid, divIdx, levelCode) {
   if (!dv) throw new Error('종별 없음');
   if (!levelCode) throw new Error('체급 없음');
   const key = liveKeyOf(gid, dv.code, levelCode);
+  const prevSig = levelSig(findLevel(gid, dv.code, levelCode));
   const level = await fetchLiveLevel(gid, dv, levelCode);
   // 선수 DB에 없는 신규 선수는 이름·소속만 등록해 둔다(상세는 없음 → 예측은 기본값으로 안전 처리)
   let added = 0;
@@ -2929,7 +3101,12 @@ async function syncLevelNow(gid, divIdx, levelCode) {
       DATA.players[p.idx].t = p.team;
     }
   });
-  if (added) computeNameCounts();
+  if (added) {
+    computeNameCounts();
+    // 새 선수가 생기면 그 선수가 낀 대진의 예측 캐시(선수 없음 → 기본값)를 버린다
+    MEMO.view.clear();
+    MEMO.pa.clear();
+  }
 
   DATA.liveLevels[key] = level;
   DATA.liveAt[key] = Date.now();
@@ -2958,7 +3135,7 @@ async function syncLevelNow(gid, divIdx, levelCode) {
   LIVE.err = '';
   updateSyncline();
   return { key: key, level: level, games: gameN, players: level.players.length, newPlayers: added,
-    completed: !!level.completed };
+    completed: !!level.completed, changed: levelSig(level) !== prevSig };
 }
 
 /** 지금 보고 있는 대회·종별·체급을 실시간으로 다시 받아 반영한다(수동 ⟳) */
@@ -2983,7 +3160,23 @@ function scheduleLiveSync(reason) {
   if (state.tab !== 'bracket') return;
   const key = currentLiveKey();
   if (!key) return;
+  // v21 — 이미 끝난(또는 경기 전) 체급은 전산망을 부르지 않는다. 화면은 저장 데이터로 그대로.
+  const why = liveSyncUnneeded();
+  if (why) {
+    LIVE_SYNC.skipKey = key;
+    LIVE_SYNC.skipWhy = why;
+    LIVE_SYNC.checkingKey = '';
+    renderLiveSyncBadge();
+    bracketDrawPromise.then(() => renderLiveSyncBadge()).catch(() => {});
+    return;
+  }
+  LIVE_SYNC.skipKey = '';
   const now = Date.now();
+  // 방금(1분 안) 성공적으로 받아온 체급은 다시 부르지 않는다 — 진행 중 체급도 1분이면 충분하다
+  if (now - (LIVE_SYNC.doneByKey[key] || 0) < LIVE_SYNC.freshMs) {
+    renderLiveSyncBadge();
+    return;
+  }
   if (now - (LIVE_SYNC.attemptByKey[key] || 0) < LIVE_SYNC.throttleMs) {
     renderLiveSyncBadge();          // 6초 안의 같은 체급 재진입은 API를 또 부르지 않는다
     return;
@@ -3001,21 +3194,38 @@ function scheduleLiveSync(reason) {
 async function runLiveSync(job, seq) {
   if (seq !== LIVE_SYNC.seq || LIVE_SYNC.checkingKey !== job.key) return;   // 더 새로운 선택이 있으면 양보
   if (state.tab !== 'bracket' || currentLiveKey() !== job.key) return;      // 화면이 이미 다른 체급이면 버린다
+  // 대진 JSON을 읽은 뒤 다시 판단한다 — 첫 진입 때는 색인으로만 봤기 때문
+  const why = liveSyncUnneeded();
+  if (why) {
+    LIVE_SYNC.skipKey = job.key;
+    LIVE_SYNC.skipWhy = why;
+    LIVE_SYNC.checkingKey = '';
+    renderLiveSyncBadge();
+    return;
+  }
   try {
-    await syncLevelNow(job.gid, job.divIdx, job.levelCode);
+    const r = await syncLevelNow(job.gid, job.divIdx, job.levelCode);
     LIVE_SYNC.doneByKey[job.key] = Date.now();
     delete LIVE_SYNC.errByKey[job.key];
     if (seq !== LIVE_SYNC.seq) return;               // 응답이 늦게 와도 최신 선택만 반영한다
     LIVE_SYNC.checkingKey = '';
     if (state.tab === 'bracket' && currentLiveKey() === job.key) {
       renderLiveSyncBadge();
-      // renderBracket()는 가로 스크롤을 0으로 되돌린다 — 자동 갱신이 보던 라운드를 튕기지 않게 위치를 살린다
-      const scroller = $('#bracketScroll');
-      const keepX = scroller ? Math.round(scroller.scrollLeft) : 0;
-      await drawBracket();                            // 최신 경기 결과·확정/예상 메달로 부드럽게 교체
-      if (scroller && state.tab === 'bracket' && currentLiveKey() === job.key) {
-        scroller.scrollLeft = keepX;
-        updateBracketEdges();
+      if (!r.changed) {
+        // 실제 경기 데이터에 변화가 없으면 대진표를 다시 그리지 않는다(끊김 없음)
+        const t = DATA.tIndex[job.gid];
+        const dv = t && t.divisions[job.divIdx];
+        const lvMeta = dv && dv.levels.find((l) => l.code === job.levelCode);
+        if (lvMeta && r.level) updateLevelStatus(lvMeta, r.level);
+      } else {
+        // renderBracket()는 가로 스크롤을 0으로 되돌린다 — 자동 갱신이 보던 라운드를 튕기지 않게 위치를 살린다
+        const scroller = $('#bracketScroll');
+        const keepX = scroller ? Math.round(scroller.scrollLeft) : 0;
+        await drawBracket();                            // 최신 경기 결과·확정/예상 메달로 부드럽게 교체
+        if (scroller && state.tab === 'bracket' && currentLiveKey() === job.key) {
+          scroller.scrollLeft = keepX;
+          updateBracketEdges();
+        }
       }
     }
     if (seq === LIVE_SYNC.seq) renderLiveSyncBadge();
