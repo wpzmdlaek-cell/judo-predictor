@@ -647,8 +647,24 @@ select, input { font: inherit; color: inherit; }
 .hc-txt span { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hc-arrow { position: relative; z-index: 1; font-size: 20px; font-weight: 700; color: var(--dim); line-height: 1; }
 
+.home-visits {
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  width: fit-content; max-width: 100%;
+  margin: 8px auto 0; padding: 5px 12px 5px 10px;
+  border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: -.01em;
+  color: #9db4d6; white-space: nowrap; overflow: hidden;
+  background: linear-gradient(180deg, rgba(20, 34, 56, .78), rgba(11, 20, 35, .78));
+  border: 1px solid rgba(125, 211, 252, .16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04);
+  font-variant-numeric: tabular-nums;
+}
+.home-visits .hv-eye { font-size: 12px; line-height: 1; margin-right: 1px; }
+.home-visits b { color: #e2ecfb; font-weight: 800; }
+.home-visits b.pending { color: #6d81a0; }
+.home-visits .hv-dot { color: #3f5372; font-weight: 800; }
+
 .home-foot {
-  margin: 14px 0 0; text-align: center; font-size: 10.5px; font-weight: 600;
+  margin: 9px 0 0; text-align: center; font-size: 10.5px; font-weight: 600;
   color: #5f7391; letter-spacing: -.01em;
 }
 .home-foot b { color: #8ea1c0; font-weight: 800; }

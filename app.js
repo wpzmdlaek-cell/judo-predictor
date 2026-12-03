@@ -110,6 +110,64 @@ function renderHomeBadges() {
   }
 }
 
+/* ---------------------------------------------------------------- 방문자 카운터
+   abacus.jasoncameron.dev — 무료·CORS 허용 카운터(천기당에서 쓴 방식).
+   · 일일 키 daily-YYYY-MM-DD (Asia/Seoul 기준 오늘) · 누적 키 total
+   · 같은 브라우저에서 같은 날 두 번째 방문부터는 localStorage 표시를 보고 hit 없이 /get 만 읽는다.
+   · 실패해도 대문 화면은 그대로 — 숫자만 '—'로 둔다. */
+const VISIT_BASE = 'https://abacus.jasoncameron.dev';
+const VISIT_NS = /^(localhost|127\.0\.0\.1)$/.test(location.hostname)
+  ? 'judo-predictor-wpzmdlaek-dev'   // 로컬 미리보기는 실서비스 누적 수치를 건드리지 않는다
+  : 'judo-predictor-wpzmdlaek';
+const VISIT_SEEN = 'jp_visit_';
+
+function seoulDayKey(d = new Date()) {
+  // en-CA 로캘은 YYYY-MM-DD 형식으로 나온다(timeZone 지정)
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(d);
+}
+
+async function visitCall(kind, key) {
+  const res = await fetch(`${VISIT_BASE}/${kind}/${VISIT_NS}/${encodeURIComponent(key)}`, { cache: 'no-store' });
+  if (res.status === 404) return 0;            // 오늘 첫 방문 전에는 일일 키가 없다
+  if (!res.ok) throw new Error(`visitor ${kind} ${res.status}`);
+  const j = await res.json();
+  const v = Number(j && j.value);
+  return Number.isFinite(v) ? v : 0;
+}
+
+async function initVisitCounter() {
+  const todayEl = $('#visitToday');
+  const totalEl = $('#visitTotal');
+  if (!todayEl || !totalEl) return;
+  const day = seoulDayKey();
+  const dayKey = `daily-${day}`;
+  let seen = false;
+  try { seen = localStorage.getItem(VISIT_SEEN + day) === '1'; } catch (e) { /* 무시 */ }
+  try {
+    let today, total;
+    if (seen) {
+      // 같은 날 재방문 — 수치만 읽는다(중복 카운트 없음)
+      [today, total] = await Promise.all([visitCall('get', dayKey), visitCall('get', 'total')]);
+    } else {
+      [today, total] = await Promise.all([visitCall('hit', dayKey), visitCall('hit', 'total')]);
+      try {
+        localStorage.setItem(VISIT_SEEN + day, '1');
+        // 지난 날짜 키 정리(최근 7일만 보관)
+        const keep = new Set();
+        for (let i = 0; i < 7; i += 1) keep.add(VISIT_SEEN + seoulDayKey(new Date(Date.now() - i * 86400000)));
+        Object.keys(localStorage).forEach((k) => { if (k.startsWith(VISIT_SEEN) && !keep.has(k)) localStorage.removeItem(k); });
+      } catch (e) { /* 무시 */ }
+    }
+    todayEl.textContent = Number(today).toLocaleString();
+    totalEl.textContent = Number(total).toLocaleString();
+  } catch (e) {
+    todayEl.textContent = '—';
+    totalEl.textContent = '—';
+  }
+}
+
 async function getDetail(idx) {
   if (!idx) return null;
   if (DATA.details[idx]) return DATA.details[idx];
@@ -2810,6 +2868,7 @@ function bind() {
 async function init() {
   try { if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; } catch (e) { /* 무시 */ }
   bind();
+  initVisitCounter();          // 대문 방문자 수 — 데이터 로딩을 기다리지 않는다
   try {
     await loadCore();
   } catch (e) {
