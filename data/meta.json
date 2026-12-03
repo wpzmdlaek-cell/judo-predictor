@@ -1,5 +1,5 @@
 {
- "updatedAt": "2026-12-03T09:53:51+09:00",
+ "updatedAt": "2026-12-03T12:32:40+09:00",
  "season": 2026,
  "source": "스포츠다이어리 유도 전산망 (judo.sportsdiary.co.kr)",
  "featured": "529",
@@ -7,10 +7,10 @@
  "featuredLastDay": "2026-12-03",
  "counts": {
   "tournaments": 46,
-  "matches": 45132,
+  "matches": 45399,
   "players": 7507,
   "detailed": 7507,
-  "head2headPairs": 38929
+  "head2headPairs": 39171
  },
  "stats": {
   "req": 404,
