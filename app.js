@@ -1679,6 +1679,7 @@ function renderBracketTab() {
       state.school = '';                            // 다른 대회 → 학교 검색도 초기화(v24)
       const si = $('#schoolInput');
       if (si) si.value = '';
+      comboCloseAll();                              // v25 — 열린 후보 목록도 함께 닫는다
       fillDivisions();
       pushHistory({ bx: 0, by: Math.round(window.scrollY) });
       scheduleLiveSync('tournament');               // 대회를 바꾸면 그 대회 최신 전산망을 바로 받아온다
@@ -2195,6 +2196,82 @@ function levelMedalSets(level, gid) {
   return out;
 }
 
+/** 4강(메달권) 진출 확률 — 대진 트리를 '라운드별로 누가 올라올지' 확률 분포로 연쇄 계산.
+    · pre=true  → 실제 결과를 무시한 시합 전 순수 예측(1회전 배치만 실제, 이후는 모델)
+    · pre=false → 이미 치른 경기는 확정(1/0)으로 두고 남은 경기만 predictPA로 예측
+    반환: Map(선수 idx → 준결승(4강) 라운드에 도달할 확률) */
+const SEMI_MEMO = new WeakMap();
+function semiReachProbs(level, opts) {
+  const asOf = (opts && opts.asOf) || null;
+  const pre = !!(opts && opts.pre);
+  let memo = SEMI_MEMO.get(level);
+  if (!memo) { memo = new Map(); SEMI_MEMO.set(level, memo); }
+  const key = (pre ? 'pre' : 'live') + '|' + asOfKeyOf(asOf) + '|v' + (DATA.detailVer || 0);
+  if (memo.has(key)) return memo.get(key);
+  const R = level.rounds || 1;
+  const out = new Map();
+  if (R < 2) {                                   // 4명 이하 체급은 1회전이 곳 4강
+    supportCandidates(level).forEach((c) => out.set(String(c.idx), 1));
+    memo.set(key, out);
+    return out;
+  }
+  const slots = buildTree(level, pre ? { ignoreActual: true, asOf } : { asOf });
+  const dists = [];
+  for (let r = 1; r <= R; r++) dists.push(new Array(slots[r - 1].length).fill(null));
+  for (let r = 1; r <= R; r++) {
+    for (let i = 0; i < slots[r - 1].length; i++) {
+      const s = slots[r - 1][i];
+      const d = new Map();
+      if (s) {
+        // 실제 결과·부전으로 승자가 정해진 슬롯은 확률 1/0
+        if (s.pred && s.pred.decided && s.winner) {
+          d.set(String(s.winner), 1);
+        } else if (r === 1) {
+          if (s.left && s.right) {
+            const p = predictPA(s.left, s.right, asOf);
+            d.set(String(s.left), p);
+            d.set(String(s.right), 1 - p);
+          } else if (s.left || s.right) {
+            d.set(String(s.left || s.right), 1);
+          }
+        } else {
+          // 이전 라운드 두 슬롯의 승자 분포를 predictPA로 곱해 합산
+          const A = dists[r - 2][i * 2] || new Map();
+          const B = dists[r - 2][i * 2 + 1] || new Map();
+          if (!A.size && !B.size) {
+            // 빈 슬롯
+          } else if (!A.size || !B.size) {
+            (A.size ? A : B).forEach((p, k) => d.set(k, p));
+          } else {
+            A.forEach((pa, a) => B.forEach((pb, b) => {
+              const pq = pa * pb;
+              if (pq < 1e-7) return;
+              const w = predictPA(a, b, asOf);
+              d.set(a, (d.get(a) || 0) + pq * w);
+              d.set(b, (d.get(b) || 0) + pq * (1 - w));
+            }));
+          }
+        }
+      }
+      dists[r - 1][i] = d;
+    }
+  }
+  // 4강 = 준결승 라운드(R-1) 슬롯에 도달한 확률의 합
+  (dists[R - 2] || []).forEach((d) => d && d.forEach((p, k) => out.set(k, (out.get(k) || 0) + p)));
+  memo.set(key, out);
+  return out;
+}
+
+/** 이미 4강(준결승) 자리를 확보했는가 — 준결승·결승·3·4위전 명단에 실제 이름이 올라 있으면 */
+function semiSecured(level, idx) {
+  const key = String(idx);
+  const R = level.rounds || 1;
+  if (R < 2) return true;
+  return (level.matches || []).some((m) => m && m.round >= R - 1 && !m.bye && !matchHasPlaceholder(m)
+    && ((m.left && String(m.left.idx) === key && !isNoShow(m.left.name))
+      || (m.right && String(m.right.idx) === key && !isNoShow(m.right.name))));
+}
+
 /** 내 선수의 라운드별 경로 — {rows, hurdle, refRow, stateTxt, stateCls} */
 function supportPath(level, idx, gid) {
   const key = String(idx);
@@ -2320,37 +2397,21 @@ function supportChips(oppIdx) {
 }
 
 function hideSupportCands() {
+  // v25 — 후보는 #supMenu 커스텀 드롭다운이 보여 준다. 옛 칩 영역은 없어졌으니 남아 있으면 치운다.
   const box = $('#supCands');
   if (!box) return;
   box.classList.add('hidden');
   box.innerHTML = '';
 }
 
-function showSupportCands(list, q) {
-  const box = $('#supCands');
-  if (!box) return;
-  box.innerHTML = '';
-  if (!list.length) {
-    box.innerHTML = `<p class="sup-none">‘${esc(q)}’ — 이 체급 참가 선수 명단에 없습니다. 성함을 다시 확인해 주세요.</p>`;
-    box.classList.remove('hidden');
-    return;
-  }
-  list.slice(0, 8).forEach((c) => {
-    const b = el('button', 'sup-cand', `<b>${esc(c.name)}</b><s>${esc(c.team || '')}${c.num ? ` · ${c.num}번` : ''}</s>`);
-    b.type = 'button';
-    b.onclick = () => selectSupport(c.idx);
-    box.appendChild(b);
-  });
-  box.classList.remove('hidden');
-}
-
 function selectSupport(idx) {
   state.supportIdx = String(idx);
   const me = supportEntry(SUPPORT.level, idx);
   const input = $('#supInput');
+  if (COMBO.sup) COMBO.sup.close();          // v25 — 후보 목록을 먼저 확실히 닫는다
   if (input) {
     input.value = me ? me.name : pName(idx);
-    // 이름을 고르면 브라우저 자동완성(datalist) 목록을 닫는다 — 목록이 서포트 줄을 덮어 탭을 가로챈다
+    // 이름을 고르면 포커스·키보드 자동완성까지 닫는다
     if (document.activeElement === input) input.blur();
   }
   hideSupportCands();
@@ -2362,6 +2423,7 @@ function selectSupport(idx) {
 
 function clearSupport() {
   state.supportIdx = null;
+  if (COMBO.sup) COMBO.sup.close();          // v25 — 후보 목록도 함께 닫는다
   const input = $('#supInput');
   if (input) input.value = '';
   hideSupportCands();
@@ -2369,6 +2431,153 @@ function clearSupport() {
   if (clearBtn) clearBtn.classList.add('hidden');
   renderSupportBody();
   highlightSupportInBracket();
+}
+
+/* ================================================================ v25 커스텀 다크 드롭다운
+   네이티브 <datalist>는 안드로이드 네이버 인앱 브라우저에서 선택 뒤에도 흰 자동완성 팝업이
+   화면에 남아 목록을 가린다(2026-12-03 제보 사진). 그래서 list/datalist를 전부 걷어내고
+   입력창 바로 아래에 직접 그리는 다크 네이비 후보 목록으로 바꾼다.
+   · 최대 COMBO_LIMIT(9)개 — 넘치면 스크롤
+   · 후보를 누르면 hidden + innerHTML 비움 + blur() → 어떤 브라우저에도 잔상이 남지 않는다
+   · 바깥 터치·Escape·✕ 버튼도 즉시 닫는다 */
+const COMBO_LIMIT = 9;
+const COMBO = { school: null, sup: null };
+
+function comboAttach(cfg) {
+  const c = {
+    input: cfg.input, menu: cfg.menu,
+    getItems: cfg.getItems, itemHTML: cfg.itemHTML,
+    emptyHTML: cfg.emptyHTML, onPick: cfg.onPick,
+    open: false, items: [], active: -1,
+  };
+  if (!c.input || !c.menu) return null;
+
+  const nodes = () => Array.from(c.menu.querySelectorAll('.combo-item'));
+
+  const close = () => {
+    c.open = false; c.active = -1; c.items = [];
+    c.menu.classList.add('hidden');
+    c.menu.innerHTML = '';
+    c.input.setAttribute('aria-expanded', 'false');
+  };
+
+  const paint = () => {
+    const q = String(c.input.value || '').trim();
+    let list = [];
+    try { list = c.getItems(q) || []; } catch (e) { list = []; }
+    c.items = list.slice(0, COMBO_LIMIT);
+    c.active = -1;
+    c.menu.innerHTML = '';
+    if (!c.items.length) {
+      const p = document.createElement('p');
+      p.className = 'combo-empty';
+      p.innerHTML = c.emptyHTML ? c.emptyHTML(q) : '검색 결과가 없습니다.';
+      c.menu.appendChild(p);
+      return;
+    }
+    c.items.forEach((it, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'combo-item';
+      b.setAttribute('role', 'option');
+      b.dataset.i = String(i);
+      b.innerHTML = c.itemHTML(it);
+      // mousedown 기본동작을 막아 입력창 포커스가 먼저 빠지지 않게 한다(클릭이 그대로 들어온다)
+      b.addEventListener('mousedown', (e) => e.preventDefault());
+      b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); choose(i); });
+      c.menu.appendChild(b);
+    });
+  };
+
+  const show = () => {
+    if (!c.open) {
+      c.open = true;
+      c.menu.classList.remove('hidden');
+      c.input.setAttribute('aria-expanded', 'true');
+    }
+    paint();
+  };
+
+  const choose = (i) => {
+    const it = c.items[i];
+    if (it === undefined) return;
+    close();                 // ① 목록을 완전히 닫고
+    c.input.blur();          // ② 포커스·키보드 자동완성까지 해제
+    c.onPick(it);            // ③ 값 적용·화면 갱신
+  };
+
+  const focusAt = (i) => {
+    if (!c.items.length) return;
+    c.active = (i + c.items.length) % c.items.length;
+    nodes().forEach((n, k) => n.classList.toggle('on', k === c.active));
+    const cur = nodes()[c.active];
+    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+  };
+
+  c.input.addEventListener('focus', show);
+  c.input.addEventListener('click', show);
+  c.input.addEventListener('input', show);
+  c.input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (!c.open) show(); focusAt(c.active + 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); if (!c.open) show(); focusAt(c.active - 1); }
+    else if (e.key === 'Escape') {
+      // 기본 동작(search 입력이 Escape로 값을 지우는 것)을 막고 목록만 닫는다
+      if (c.open) { e.preventDefault(); close(); e.stopPropagation(); }
+    }
+    else if (e.key === 'Enter' && c.open) {
+      if (!c.items.length) return;
+      e.preventDefault();
+      choose(c.active >= 0 ? c.active : 0);
+    }
+  });
+  // 안전망 — 키보드·프로그램으로 포커스가 빠지면 닫는다(후보 클릭은 choose가 이미 닫음)
+  c.input.addEventListener('blur', () => {
+    setTimeout(() => { if (!c.menu.contains(document.activeElement)) close(); }, 90);
+  });
+
+  c.show = show; c.close = close;
+  c.refresh = () => { if (c.open) paint(); };
+  return c;
+}
+
+function comboCloseAll() {
+  Object.keys(COMBO).forEach((k) => { if (COMBO[k]) COMBO[k].close(); });
+}
+
+/* 바깥 터치 — 후보 목록·입력창 밖을 누르면 즉시 닫는다 */
+function comboOutside(e) {
+  Object.keys(COMBO).forEach((k) => {
+    const c = COMBO[k];
+    if (!c || !c.open) return;
+    if (c.input === e.target || c.menu.contains(e.target)) return;
+    c.close();
+  });
+}
+
+/** 학교 후보 — 이름 부분 일치('도개중'도 '도개중학교'로), 인원 많은 학교부터 */
+function comboSchoolItems(q) {
+  const teams = (SCHOOL.loaded && Array.isArray(SCHOOL.teams)) ? SCHOOL.teams : [];
+  if (!q) return teams.slice(0, COMBO_LIMIT);
+  const qb = q.replace(/학교$/, '');
+  return teams.filter((t) => {
+    const bare = t.name.replace(/학교$/, '');
+    return t.name.includes(q) || (!!qb && bare.includes(qb));
+  }).slice(0, COMBO_LIMIT);
+}
+function comboSchoolItemHTML(t) {
+  return `<b>${esc(t.name)}</b><s>(${t.n}명)</s>`;
+}
+
+/** 내 선수 후보 — 이 체급 참가 선수만, 동명이인은 소속·번호로 구분 */
+function comboSupportItems(q) {
+  const cands = SUPPORT.level ? supportCandidates(SUPPORT.level) : [];
+  if (!q) return cands.slice(0, COMBO_LIMIT);
+  const { list } = supportLookup(q);
+  return list.slice(0, COMBO_LIMIT);
+}
+function comboSupportItemHTML(c) {
+  const meta = [c.team || '', c.num ? `${c.num}번` : ''].filter(Boolean).join(' · ');
+  return `<b>${esc(c.name)}</b><s>(${esc(meta)})</s>`;
 }
 
 /** 입력값으로 참가 선수 찾기 — 이름이 정확히 같은 선수를 먼저, 없으면 이름·소속 부분 일치 */
@@ -2496,14 +2705,9 @@ function renderSupport(level) {
   const body = $('#supBody');
   if (!body) return;
   const cands = supportCandidates(level);
-  const dl = $('#supList');
-  if (dl) {
-    dl.innerHTML = cands
-      .map((c) => `<option value="${esc(c.name)}" label="${esc(c.team || '')}${c.num ? ` · ${c.num}번` : ''}"></option>`)
-      .join('');
-  }
   const input = $('#supInput');
-  if (input) input.placeholder = cands.length ? `내 선수 이름 (참가 ${cands.length}명)` : '내 선수 이름';
+  if (input) input.placeholder = cands.length ? `선수 이름 입력 (참가 ${cands.length}명)` : '선수 이름을 입력하세요';
+  if (COMBO.sup) COMBO.sup.refresh();          // v25 — 체급이 바뀌면 후보 목록도 새로
   const hint = $('#supHint');
   if (hint) hint.textContent = cands.length ? `참가 ${cands.length}명 · 이름을 고르면 결승까지` : '이름을 넣으면 결승까지 상대·공략';
   // 고른 선수가 이 체급에 없으면(대회·종별·체급 전환) 선택을 푼다
@@ -2838,31 +3042,34 @@ function schoolStatus(level, idx) {
 }
 
 function renderSchool() {
-  const body = $('#schoolBody'), input = $('#schoolInput'), dl = $('#schoolList'), hint = $('#schoolHint');
+  const body = $('#schoolBody'), input = $('#schoolInput'), hint = $('#schoolHint');
   if (!body) return;
   if (SCHOOL.gid !== state.gid) {
     schoolReset();
     if (input) input.value = '';
     state.school = '';
   }
+  if (COMBO.school) COMBO.school.refresh();    // v25 — 학교 명단이 채워지면 후보 목록도 새로
+  // v25 — 시합 전·진행 중에는 '메달 예측', 대회가 끝났으면 '최종 성적'
+  const titleEl = $('#schoolTitle');
+  if (titleEl) {
+    const done = tournamentFinished();
+    titleEl.textContent = done ? '🏆 우리 팀 최종 성적' : '🏅 우리 팀 메달 예측';
+  }
   const q = String(state.school || '').trim();
   if (hint) hint.textContent = SCHOOL.loaded
-    ? `이 대회 ${SCHOOL.teams.length}개 학교` : '이 대회 전 종별·전 체급';
+    ? `이 대회 ${SCHOOL.teams.length}개 학교·팀` : '이 대회 전 종별·전 체급';
   if (!SCHOOL.loaded) {
     body.innerHTML = SCHOOL.loading
       ? '<p class="school-note">이 대회 전 종별·전 체급 명단을 불러오는 중…</p>'
-      : '<p class="school-note">학교 이름을 넣으면 이 대회 <b>전 종별·전 체급</b>에서 그 학교 선수 전원의 상태·다음 상대를 모아 보여 드립니다.</p>';
+      : '<p class="school-note">학교·팀 이름을 넣으면 이 대회 <b>전 종별·전 체급</b>에서 그 소속 선수 전원의 상태·다음 상대·4강확률을 모아 보여 드립니다.</p>';
     return;
-  }
-  if (dl) {
-    dl.innerHTML = SCHOOL.teams.slice(0, 500)
-      .map((t) => `<option value="${esc(t.name)}" label="${t.n}명"></option>`).join('');
   }
   const clearBtn = $('#schoolClear');
   if (clearBtn) clearBtn.classList.toggle('hidden', !q);
   if (!q) {
     const players = SCHOOL.levels.reduce((s, e) => s + (supportCandidates(e.level).length), 0);
-    body.innerHTML = `<p class="school-note">이 대회 참가 학교 <b>${SCHOOL.teams.length}</b>곳 · 선수 <b>${players}</b>명. 학교 이름을 넣어 보세요.</p>`;
+    body.innerHTML = `<p class="school-note">이 대회 참가 학교·팀 <b>${SCHOOL.teams.length}</b>곳 · 선수 <b>${players}</b>명. 학교·팀 이름을 넣어 보세요.</p>`;
     return;
   }
   const hit = SCHOOL.teams.filter((t) => {
@@ -2871,7 +3078,7 @@ function renderSchool() {
     return t.name.includes(q) || (qb && bare.includes(qb));
   });
   if (!hit.length) {
-    body.innerHTML = `<p class="school-note">‘${esc(q)}’ 학교가 이 대회 명단에 없습니다. 학교 이름을 다시 확인해 주세요.</p>`;
+    body.innerHTML = `<p class="school-note">‘${esc(q)}’ 학교·팀이 이 대회 명단에 없습니다. 이름을 다시 확인해 주세요.</p>`;
     return;
   }
   const names = new Set(hit.map((t) => t.name));
@@ -2906,16 +3113,29 @@ function renderSchool() {
   renderSchoolRows(names);
 }
 
-/** 학교 선수 줄 그리기 — 상세가 다 도착한 뒤 schoolStatus(supportPath/predictPA)로 계산한다 */
+/** 학교 선수 줄 그리기 — 상세가 다 도착한 뒤 schoolStatus(supportPath/predictPA)로 계산한다
+    v25 — 각 줄에 그 선수의 4강(메달권) 진출 확률도 같이 — 시합 전 기준, 이미 4강 확정이면 100% */
 function renderSchoolRows(names) {
   const body = $('#schoolBody');
   if (!body) return;
   const rows = [];
+  const asOf = asOfFor(state.gid);
   SCHOOL.levels.forEach((e) => {
-    supportCandidates(e.level)
+    const mine = supportCandidates(e.level)
       .filter((cd) => names.has((cd.team || '').trim()))
-      .sort((a, b) => ((a.num || 9999) - (b.num || 9999)) || String(a.name).localeCompare(String(b.name)))
-      .forEach((cd) => rows.push({ e, cd, st: schoolStatus(e.level, cd.idx) }));
+      .sort((a, b) => ((a.num || 9999) - (b.num || 9999)) || String(a.name).localeCompare(String(b.name)));
+    if (!mine.length) return;
+    let semi = null;
+    try { semi = semiReachProbs(e.level, { asOf, pre: true }); } catch (err) { semi = null; }
+    mine.forEach((cd) => {
+      const key = String(cd.idx);
+      const secured = semiSecured(e.level, cd.idx);
+      const p = semi && semi.has(key) ? semi.get(key) : null;
+      const pct = secured ? 100 : (p == null ? null : Math.round(p * 100));
+      // 아주 낮아도 0으로 잘리면 '아예 불가능'처럼 보인다 — 1% 미만으로 표기
+      const semiTxt = pct == null ? null : (pct === 0 && p > 0 ? '1% 미만' : `${pct}%`);
+      rows.push({ e, cd, st: schoolStatus(e.level, cd.idx), semiTxt, semiFull: pct === 100 });
+    });
   });
   if (!rows.length) {
     body.innerHTML = '<p class="school-note">이 대회 대진표에서 해당 학교 선수를 찾지 못했습니다.</p>';
@@ -2935,7 +3155,7 @@ function renderSchoolRows(names) {
     `<div class="school-sum-a"><b>${esc(schoolNames.join(' · '))}</b> · 출전 <b>${rows.length}</b>명</div>` +
     (bits.length ? `<div class="school-sum-b">${esc(bits.join(' · '))}</div>` : '')));
   let curDiv = '';
-  rows.forEach(({ e, cd, st }) => {
+  rows.forEach(({ e, cd, st, semiTxt, semiFull }) => {
     if (e.divName !== curDiv) {
       curDiv = e.divName;
       body.appendChild(el('div', 'school-div', esc(curDiv)));
@@ -2944,14 +3164,17 @@ function renderSchoolRows(names) {
     b.type = 'button';
     b.innerHTML = `<span class="sl-lv">${esc(e.level.levelName)}</span>` +
       `<span class="sl-mid"><span class="sl-nm">${esc(cd.name)}${dhBadgeHTML(cd.idx)}</span>` +
-      `<span class="sl-sub">${esc(st.next || '상대 미정')}</span></span>` +
+      `<span class="sl-sub">${esc(st.next || '상대 미정')}</span>` +
+      (semiTxt != null ? `<span class="sl-semi">4강확률 <b class="${semiFull ? 'full' : ''}">${semiTxt}</b></span>` : '') +
+      '</span>' +
       `<span class="sl-state ${st.cls}">${esc(st.txt)}</span>`;
     b.title = `${cd.name} · ${e.divName} ${e.level.levelName} — 눌러서 이 체급 대진표·필승 서포트로`;
     b.onclick = () => openSchoolPlayer(e.divCode, e.level.levelCode, cd.idx);
     body.appendChild(b);
   });
   body.appendChild(el('p', 'school-foot',
-    '상태·승률은 이 대회 전적 기준이고, 줄을 누르면 그 체급 대진표와 내 선수 필승 서포트로 이동합니다.'));
+    '상태·승률은 이 대회 전적 기준입니다. 4강확률은 8강(준준결승)을 이겨 4강(메달권)에 올라갈 모델 예측이고, ' +
+    '이미 4강 자리를 확보한 선수는 100%로 표시합니다. 줄을 누르면 그 체급 대진표와 필승 서포트로 이동합니다.'));
 }
 
 function openSchoolPlayer(divCode, levelCode, idx) {
@@ -3019,6 +3242,27 @@ function isRealMatch(m) {
 function todayStr() {
   const d = new Date(Date.now() + 9 * 3600 * 1000);
   return d.toISOString().slice(0, 10);
+}
+
+/** 대회가 완전히 끝났는가 — 마지막 경기일이 지났거나, 이 대회 전 체급 경기가 모두 끝났으면 true
+    v25 — 우리 팀 섹션 제목을 '메달 예측'(시합 전·진행 중) ↔ '최종 성적'(대회 종료)으로 바꾼다 */
+function tournamentFinished(gid) {
+  const g = gid || state.gid;
+  const t = DATA.tIndex[g];
+  if (!t) return false;
+  const day = String(t.lastGameDay || '').slice(0, 10);
+  const today = todayStr();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day) && day < today) return true;
+  if (!SCHOOL.loaded || SCHOOL.gid !== g || !SCHOOL.levels.length) return false;
+  // 마지막 날이 오늘인 대회 — 남은 경기가 하나도 없으면 끝난 것으로 본다
+  return SCHOOL.levels.every((e) => {
+    const lv = e.level;
+    if (!lv) return true;
+    if (levelUnfinished(lv)) return false;
+    const d = String(lv.day || lv.drawDay || '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d > today) return false;
+    return true;
+  });
 }
 
 /** 체급 경기일이 아직 오지 않았는가 — 대진만 편성된 상태 */
@@ -4343,24 +4587,45 @@ function bind() {
   $('#pickerOverlay').onclick = (e) => { if (e.target.id === 'pickerOverlay') closePicker(); };
   $('#pickerInput').addEventListener('input', (e) => renderPickerResults(e.target.value));
   $('#dbSearch').addEventListener('input', (e) => { state.dbQuery = e.target.value; renderDbList(); });
-  // v23 — 대진표 '내 선수 맞춤 필승 서포트' 이름 입력
+  // v25 — 학교·선수 입력창: 네이티브 datalist 대신 직접 그린 다크 드롭다운
+  COMBO.school = comboAttach({
+    input: $('#schoolInput'), menu: $('#schoolMenu'),
+    getItems: comboSchoolItems,
+    itemHTML: comboSchoolItemHTML,
+    emptyHTML: (q) => (!SCHOOL.loaded
+      ? '이 대회 학교 명단을 불러오는 중…'
+      : (q ? `‘${esc(q)}’ 학교·팀이 이 대회 명단에 없습니다.` : '학교 · 팀 이름을 입력하세요.')),
+    onPick: (t) => {
+      state.school = t.name;
+      const inp = $('#schoolInput');
+      if (inp) inp.value = t.name;
+      renderSchool();
+    },
+  });
+  COMBO.sup = comboAttach({
+    input: $('#supInput'), menu: $('#supMenu'),
+    getItems: comboSupportItems,
+    itemHTML: comboSupportItemHTML,
+    emptyHTML: (q) => (!SUPPORT.level
+      ? '먼저 대회·종별·체급을 고르세요.'
+      : (q ? `‘${esc(q)}’ — 이 체급 참가 선수 명단에 없습니다.` : '선수 이름을 입력하세요.')),
+    onPick: (c) => selectSupport(c.idx),
+  });
+  document.addEventListener('pointerdown', comboOutside, true);
+  document.addEventListener('touchstart', comboOutside, true, { passive: true });
+
+  // v23 — 대진표 '내 선수 맞춤 필승 서포트' 이름 입력 (v25: 후보 목록은 커스텀 드롭다운)
   const supInput = $('#supInput');
   if (supInput) {
     supInput.addEventListener('input', () => {
       const q = supInput.value;
-      if (!q.trim()) { hideSupportCands(); return; }
-      const { list, exact } = supportLookup(q);
+      if (!q.trim()) { if (COMBO.sup) COMBO.sup.close(); return; }
+      const { exact } = supportLookup(q);
       if (exact.length === 1) { selectSupport(exact[0].idx); return; }   // 전체 이름을 다 적으면 바로 고른다
-      showSupportCands(exact.length > 1 ? exact : list, q);              // 동명이인·부분 이름은 칩으로 고르게
     });
     supInput.addEventListener('change', () => {
       const { list } = supportLookup(supInput.value);
       if (list.length === 1) selectSupport(list[0].idx);
-    });
-    supInput.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      const { list } = supportLookup(supInput.value);
-      if (list.length) { e.preventDefault(); selectSupport(list[0].idx); }
     });
   }
   const supClear = $('#supClear');
@@ -4377,9 +4642,6 @@ function bind() {
       state.school = schoolInput.value;
       renderSchool();
       kick();
-      // 학교 이름을 정확히 다 적으면 자동완성 목록을 닫아 결과 줄을 바로 누를 수 있게 한다
-      const v = schoolInput.value.trim();
-      if (v && SCHOOL.loaded && SCHOOL.teams.some((t) => t.name === v)) setTimeout(() => schoolInput.blur(), 60);
     });
     schoolInput.addEventListener('change', () => {
       state.school = schoolInput.value;
@@ -4388,6 +4650,7 @@ function bind() {
   }
   const schoolClear = $('#schoolClear');
   if (schoolClear) schoolClear.onclick = () => {
+    if (COMBO.school) COMBO.school.close();
     state.school = '';
     const inp = $('#schoolInput');
     if (inp) inp.value = '';

@@ -1080,3 +1080,61 @@ select, input { font: inherit; color: inherit; }
   .school-row .sl-state { font-size: 9px; padding: 2px 5px; }
 }
 .sup-state.bronze { color: #e6a97f; background: rgba(217, 141, 95, .14); border-color: rgba(217, 141, 95, .4); }
+
+/* ==========================================================
+   v25 — 커스텀 다크 드롭다운 (네이티브 datalist 제거)
+   안드로이드 네이버 인앱 브라우저에서 <datalist> 흰 자동완성 팝업이 선택 뒤에도
+   남아 목록을 가리던 문제 — 직접 그린 다크 네이비 후보 목록으로 대체한다.
+   ========================================================== */
+.combo { position: relative; flex: 1 1 auto; min-width: 0; }
+.combo input { width: 100%; }
+.combo-menu {
+  position: absolute; left: 0; right: 0; top: calc(100% + 6px);
+  z-index: 80;
+  padding: 5px;
+  background: linear-gradient(180deg, #0e1a2d, #0a1424);
+  border: 1px solid #24405f;
+  border-radius: 12px;
+  box-shadow: 0 16px 34px rgba(0, 0, 0, .6), 0 0 0 1px rgba(56, 189, 248, .06),
+              inset 0 1px 0 rgba(255, 255, 255, .05);
+  max-height: 340px; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.combo-menu::-webkit-scrollbar { width: 6px; }
+.combo-menu::-webkit-scrollbar-thumb { background: #24374f; border-radius: 6px; }
+.combo-item {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  width: 100%; text-align: left;
+  background: transparent; border: 1px solid transparent; border-radius: 9px;
+  padding: 9px 10px; min-height: 40px;
+  color: inherit;
+}
+.combo-item + .combo-item { margin-top: 2px; }
+.combo-item b {
+  font-size: 13.5px; font-weight: 800; color: #e8eefc; letter-spacing: -.01em;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.combo-item s {
+  flex: none; text-decoration: none;
+  font-size: 11px; font-weight: 700; color: #7f93b3;
+  white-space: nowrap; max-width: 58%; overflow: hidden; text-overflow: ellipsis;
+}
+.combo-item.on, .combo-item:active, .combo-item:hover {
+  background: #16375a; border-color: #2b5a86;
+}
+.combo-empty {
+  margin: 0; padding: 10px 11px;
+  font-size: 11.5px; line-height: 1.5; color: #8ea1c0;
+}
+@media (max-width: 359px) {
+  .combo-item b { font-size: 12.5px; }
+  .combo-item s { font-size: 10px; }
+}
+
+/* v25 — 우리 팀 메달 예측: 각 줄의 4강(메달권) 진출 확률 */
+.school-row .sl-semi {
+  font-size: 10px; font-weight: 700; color: #7f93b3; letter-spacing: -.01em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.school-row .sl-semi b { color: #7dd3fc; font-size: 10.5px; font-weight: 900; }
+.school-row .sl-semi b.full { color: #fcd34d; }

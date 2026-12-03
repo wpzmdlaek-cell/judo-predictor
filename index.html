@@ -16,9 +16,9 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<meta name="app-version" content="24">
+<meta name="app-version" content="25">
 <link rel="preload" as="image" href="assets/hero-judo.webp" fetchpriority="high">
-<link rel="stylesheet" href="app.css?v=24">
+<link rel="stylesheet" href="app.css?v=25">
 </head>
 <body>
 <div id="app">
@@ -26,7 +26,7 @@
     <div class="brand" id="brandHome" role="button" tabindex="0" aria-label="대문으로 이동">
       <span class="logo" aria-hidden="true">🥋</span>
       <div class="brand-txt">
-        <h1>유도 승자예측 <span id="appVer" class="ver">v24</span></h1>
+        <h1>유도 승자예측 <span id="appVer" class="ver">v25</span></h1>
         <p id="syncline">전산망 동기화 중…</p>
       </div>
     </div>
@@ -43,7 +43,7 @@
         <div class="hero-shade" aria-hidden="true"></div>
         <div class="hero-inner">
           <span class="hero-kicker">JUDO WINNER PREDICTION</span>
-          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v24</span></h2>
+          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v25</span></h2>
           <p class="hero-sub">전산망 전적·기술 데이터로 승부를 읽습니다</p>
           <div class="hero-badges">
             <span class="hbadge live"><i aria-hidden="true"></i>실시간 동기화</span>
@@ -202,12 +202,18 @@
       </div>
 
       <!-- v24 — 우리 학교 모아보기: 이 대회 전 종별·전 체급에서 우리 학교 선수를 한 화면에 -->
+      <!-- v25 — 이름을 '🏅 우리 팀 메달 예측'으로 -->
       <div class="school card" id="schoolCard">
-        <h2 class="card-h">🏫 우리 학교 모아보기 <span class="hint" id="schoolHint">이 대회 전 종별·전 체급</span></h2>
+        <h2 class="card-h"><span id="schoolTitle">🏅 우리 팀 메달 예측</span> <span class="hint" id="schoolHint">이 대회 전 종별·전 체급</span></h2>
         <div class="sup-pick school-pick">
-          <input id="schoolInput" type="search" list="schoolList" placeholder="학교 이름 (예: 도개중학교)"
-                 autocomplete="off" autocapitalize="off" enterkeyhint="search" aria-label="학교 이름">
-          <datalist id="schoolList"></datalist>
+          <!-- v25 — 네이티브 datalist 제거: 직접 만든 다크 드롭다운(.combo-menu) -->
+          <div class="combo" id="schoolCombo">
+            <input id="schoolInput" type="search" placeholder="학교 · 팀 이름을 입력하세요"
+                   autocomplete="off" autocorrect="off" spellcheck="false" autocapitalize="off"
+                   enterkeyhint="search" aria-label="학교 · 팀 이름" role="combobox"
+                   aria-autocomplete="list" aria-controls="schoolMenu" aria-expanded="false">
+            <div id="schoolMenu" class="combo-menu hidden" role="listbox" aria-label="학교 · 팀 후보"></div>
+          </div>
           <button type="button" id="schoolClear" class="ghost-btn hidden" aria-label="학교 지우기">✕</button>
         </div>
         <div id="schoolBody" class="school-body">
@@ -241,12 +247,16 @@
         <div class="support card" id="supportCard">
           <h2 class="card-h">🥋 내 선수 맞춤 필승 서포트 <span class="hint" id="supHint">이름을 넣으면 결승까지 상대·공략</span></h2>
           <div class="sup-pick">
-            <input id="supInput" type="search" list="supList" placeholder="내 선수 이름 (예: 박준현)"
-                   autocomplete="off" autocapitalize="off" enterkeyhint="search" aria-label="내 선수 이름">
-            <datalist id="supList"></datalist>
+            <!-- v25 — 네이티브 datalist 제거: 직접 만든 다크 드롭다운(.combo-menu) -->
+            <div class="combo" id="supCombo">
+              <input id="supInput" type="search" placeholder="선수 이름을 입력하세요"
+                     autocomplete="off" autocorrect="off" spellcheck="false" autocapitalize="off"
+                     enterkeyhint="search" aria-label="내 선수 이름" role="combobox"
+                     aria-autocomplete="list" aria-controls="supMenu" aria-expanded="false">
+              <div id="supMenu" class="combo-menu hidden" role="listbox" aria-label="내 선수 후보"></div>
+            </div>
             <button type="button" id="supClear" class="ghost-btn hidden" aria-label="내 선수 지우기">✕</button>
           </div>
-          <div id="supCands" class="sup-cands hidden"></div>
           <div id="supBody" class="sup-body"></div>
           <div class="sup-actions hidden" id="supActions">
             <button type="button" id="supSaveImg" class="btn gold">🖼️ 공략 카드 이미지 저장</button>
@@ -274,7 +284,7 @@
     <!-- ============ TAB 3 : PLAYER DB ============ -->
     <section id="tab-db" class="tab-panel">
       <div class="db-search card">
-        <input id="dbSearch" type="search" placeholder="이름 · 소속 검색 (예: 홍길동 · OO학교)" autocomplete="off">
+        <input id="dbSearch" type="search" placeholder="이름 · 소속으로 검색" autocomplete="off">
         <div class="db-filters" id="dbFilters"></div>
         <div class="db-filters db-levels hidden" id="dbLevels"></div>
       </div>
@@ -297,12 +307,12 @@
       <strong id="pickerTitle">선수 선택</strong>
       <button id="pickerClose" class="ghost-btn" aria-label="닫기">✕</button>
     </div>
-    <input id="pickerInput" type="search" placeholder="이름 또는 소속으로 검색 (예: 홍길동 · OO학교)" autocomplete="off" autofocus>
+    <input id="pickerInput" type="search" placeholder="이름 또는 소속으로 검색" autocomplete="off" autofocus>
     <div id="pickerResults" class="picker-results"></div>
   </div>
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script src="app.js?v=24"></script>
+<script src="app.js?v=25"></script>
 </body>
 </html>
