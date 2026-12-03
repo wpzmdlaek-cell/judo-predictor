@@ -1,0 +1,31 @@
+name: v27-backfill
+on:
+  workflow_dispatch:
+  permissions:
+    contents: write
+    jobs:
+      apply:
+          runs-on: ubuntu-latest
+              timeout-minutes: 120
+                  steps:
+                        - uses: actions/checkout@v4
+                                with:
+                                          fetch-depth: 1
+                                                - uses: actions/setup-python@v5
+                                                        with:
+                                                                  python-version: '3.11'
+                                                                        - run: |
+                                                                                  git config user.name "judo-sync-bot"
+                                                                                            git config user.email "github-actions[bot]@users.noreply.github.com"
+                                                                                                      python3 scripts/sync_sportsdiary.py --videos-backfill --only 529,527,525,561,555 --video-budget 2400 --workers 12 || true
+                                                                                                                git add data
+                                                                                                                          git commit -m "chore(data): v27 영상 1" || true
+                                                                                                                                    git push origin HEAD:main || true
+                                                                                                                                              python3 scripts/sync_sportsdiary.py --videos-backfill --only 521,514,540,536,512 --video-budget 2400 --workers 12 || true
+                                                                                                                                                        git add data
+                                                                                                                                                                  git commit -m "chore(data): v27 영상 2" || true
+                                                                                                                                                                            git push origin HEAD:main || true
+                                                                                                                                                                                      git rm -q .github/workflows/v27-backfill.yml .github/workflows/apply-bundle.yml tiny.txt || true
+                                                                                                                                                                                                git commit -m "chore: 1회용 정리" || true
+                                                                                                                                                                                                          git push origin HEAD:main || true
+                                                                                                                                                                                                          
