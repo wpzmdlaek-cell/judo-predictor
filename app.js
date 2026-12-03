@@ -1676,9 +1676,7 @@ function renderBracketTab() {
       saveCurrentEntry();
       state.gid = tsel.value; state.divisionIdx = 0;
       state.asOfCtx = null; state.asOf = null;      // 다른 대회 → 기준 컨텍스트 해제
-      state.school = '';                            // 다른 대회 → 학교 검색도 초기화(v24)
-      const si = $('#schoolInput');
-      if (si) si.value = '';
+      clearSchool();                                // 다른 대회 → 팀 검색·결과 초기화(v24·v26)
       comboCloseAll();                              // v25 — 열린 후보 목록도 함께 닫는다
       fillDivisions();
       pushHistory({ bx: 0, by: Math.round(window.scrollY) });
@@ -1708,6 +1706,7 @@ function fillDivisions() {
   dsel.onchange = () => {
     saveCurrentEntry();
     state.divisionIdx = Number(dsel.value);
+    clearSchool();                                  // v26 — 종별을 바꾸면 팀 검색·결과를 비운다
     fillLevels();
     pushHistory({ bx: 0, by: Math.round(window.scrollY) });
     scheduleLiveSync('division');                   // 종별을 바꾸면 그 종별 최신 전산망을 받아온다
@@ -1741,6 +1740,7 @@ function fillLevels() {
   lsel.onchange = () => {
     saveCurrentEntry();
     state.levelCode = lsel.value;
+    clearSchool();                                  // v26 — 체급을 바꾸면 팀 검색·결과를 비운다
     drawBracket();
     pushHistory({ bx: 0, by: Math.round(window.scrollY) });
     scheduleLiveSync('level');                      // 체급을 바꿀 때마다 그 체급 최신 전산망을 받아온다
@@ -2963,6 +2963,20 @@ function schoolReset() {
   SCHOOL.rowsKey = '';
   SCHOOL.rowsReady = false;
   SCHOOL.token = (SCHOOL.token || 0) + 1;
+}
+
+/** v26 — 상단 대회·종별·체급을 '사용자가 직접' 바꾸면(select change) 우리 팀 검색어와 결과를 비운다.
+    바꾼 체급의 메달리스트·대진표가 바로 보이게 하기 위해서다.
+    openSchoolPlayer()처럼 코드로 체급을 옮길 때는 select의 change 이벤트가 나지 않으므로,
+    우리 팀 목록에서 선수 줄을 눌러 이동하는 경우에는 검색어와 결과가 그대로 유지된다. */
+function clearSchool() {
+  if (COMBO.school) COMBO.school.close();     // 열려 있던 후보 목록도 함께 닫는다
+  state.school = '';
+  SCHOOL.rowsKey = '';                        // 같은 학교를 다시 넣어도 새로 계산
+  SCHOOL.rowsReady = false;
+  const inp = $('#schoolInput');
+  if (inp) inp.value = '';
+  renderSchool();
 }
 
 function schoolLoad() {
@@ -4649,13 +4663,7 @@ function bind() {
     });
   }
   const schoolClear = $('#schoolClear');
-  if (schoolClear) schoolClear.onclick = () => {
-    if (COMBO.school) COMBO.school.close();
-    state.school = '';
-    const inp = $('#schoolInput');
-    if (inp) inp.value = '';
-    renderSchool();
-  };
+  if (schoolClear) schoolClear.onclick = () => clearSchool();   // v26 — ✕ 도 같은 초기화를 쓴다
   $('#btnRefresh').onclick = () => refreshEverything();
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closePicker();

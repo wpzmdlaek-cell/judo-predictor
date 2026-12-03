@@ -18,6 +18,33 @@ GitHub Actions(`.github/workflows/sync.yml`)가 **30분마다** 진행 중 대�
 (공개 프록시 corsproxy.io·codetabs·allorigins는 POST/응답이 모두 실패해 폴백으로 쓰지 않습니다.)
 실시간 조회가 실패하면 저장된 JSON만 갱신하고 그 사실을 토스트로 알립니다.
 
+### v26 — 상단 종별·체급을 바꾸면 '우리 팀' 검색·결과 자동 초기화 (2026-12-04)
+
+**요청** — "상단 종별·체급 드롭다운을 변경하면 열려 있던 우리 팀 최종 성적 / 메달 예측 선택이 자동으로 초기화(접힘)"
+→ 바꾼 체급의 메달리스트·대진표가 바로 눈에 들어오게.
+
+**바꾼 것**
+
+1. **`clearSchool()` 추가** — 팀 검색어(`state.school`)·결과 목록·열린 후보 목록(`#schoolMenu`)·✕ 버튼을 한 번에 비우고 `renderSchool()`로 안내 문구를 다시 그린다.
+   `SCHOOL.rowsKey`/`rowsReady`도 같이 초기화해 같은 학교를 다시 넣어도 새로 계산한다.
+2. **상단 `#selDivision`(종별)·`#selLevel`(체급) `change` 이벤트에서 `clearSchool()` 호출** — 사용자가 직접 바꾼 경우에만.
+   `#selTournament`(대회)는 v24부터 초기화하고 있었고, 이번에 같은 `clearSchool()`로 통일했다.
+3. **예외 — 우리 팀 결과에서 선수 줄을 눌러 그 체급으로 이동(`openSchoolPlayer`)할 때는 목록이 유지된다.**
+   그 경로는 `state.levelCode`를 코드로 바꾸고 select의 `change` 이벤트가 나지 않으므로 초기화가 일어나지 않는다.
+4. 버전 `v26` — `index.html` 상단·대문 배지, `app.css?v=26`·`app.js?v=26`, `sw.js` 캐시 `judo-predictor-v26`.
+
+**검증**
+
+```bash
+python3 scripts/predict_test.py          # 계산식 회귀(변경 없음 확인)
+LD_LIBRARY_PATH=/workspace/.cache/chromedeps/root/usr/lib/x86_64-linux-gnu \
+  python3 scripts/v26_local_check.py     # 로컬 390×844 — 검색 21명 → 체급 변경 시 빈 카드 + 새 체급 메달·대진
+LD_LIBRARY_PATH=/workspace/.cache/chromedeps/root/usr/lib/x86_64-linux-gnu \
+  python3 scripts/v26_live_check.py      # 라이브 v26 + downloads/judo_v26_clear_on_level.png
+```
+
+- 스크린샷: `downloads/judo_v26_clear_on_level.png` — 체급(-55kg→-45kg) 변경 직후: 팀 입력창·결과가 비고, 아래에 바꾼 체급의 예상·확정 메달리스트가 바로 보인다.
+
 ### v25 — 네이티브 datalist 제거 · 커스텀 다크 드롭다운 · 우리 팀 메달 예측 (2026-12-03)
 
 **요청** — "네이버 인앱 브라우저에서 흰 자동완성 팝업이 선택 후에도 남아 목록을 가린다" (제보 사진) +
