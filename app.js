@@ -916,10 +916,74 @@ function dhBadgeHTML(idx) {
     `통산 ${Math.round(info.career * 100)}%${info.medals ? ` · 최근 입상 ${info.medals}건` : ''}`;
   return `<span class="dh-badge" title="${esc(t)}" aria-label="다크호스 · 복병">⚡</span>`;
 }
-/** 유튜브 시합 영상 검색 주소 — 이름·소속으로 '유도 {이름} {소속}' */
-function ytSearchURL(name, team) {
-  return 'https://www.youtube.com/results?search_query=' +
-    encodeURIComponent(`유도 ${name || ''} ${team || ''}`.replace(/\s+/g, ' ').trim());
+/** ---------------------------------------------------------------- v27 실제 시합 영상
+   스포츠다이어리 전산망(match_video_info.asp)이 확인해 준 '실제 경기 영상'만 연결한다.
+   저장 형식: "유튜브ID@시작초" (예: "lMHjcbIvw0o@2859") — 없으면 버튼도 그리지 않는다.
+   v24의 '유튜브 일반 검색(유도 이름 소속)'은 엉뚱한 영상으로 보내므로 걷어냈다. */
+function ytVideoURL(v) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  const at = s.indexOf('@');
+  const id = (at < 0 ? s : s.slice(0, at)).trim();
+  if (!/^[A-Za-z0-9_-]{6,}$/.test(id)) return '';
+  const sec = at < 0 ? NaN : parseInt(s.slice(at + 1), 10);
+  return `https://www.youtube.com/watch?v=${id}` +
+    (Number.isFinite(sec) && sec > 0 ? `&t=${sec}s` : '');
+}
+
+/** 대회 이름을 버튼에 들어갈 짧은 이름으로 — '2026 제주컵 전국유도대회' → '제주컵' */
+function shortTourName(n) {
+  let s = String(n || '')
+    .replace(/^\d{4}\s*/, '')
+    .replace(/^제\s*\d+\s*회\s*/, '')
+    .replace(/\([^)]*\)/g, '')
+    .trim();
+  s = s.replace(/\s*전국유도대회$/, '')
+    .replace(/\s*(전국)?(초·중·고등학교)?\s*유도연맹전$/, '')
+    .trim();
+  return s.length > 14 ? s.slice(0, 13) + '…' : s;
+}
+
+function tourLabel(gid) {
+  const t = DATA.tIndex[String(gid || '')];
+  return shortTourName(t && t.name ? t.name : '');
+}
+
+/** 최근 실제 시합 영상 — 상세(vids 최대 3건) 우선, 아직 안 왔으면 players.json의 vv 1건 */
+function recentVideos(idx) {
+  const key = idx == null ? '' : String(idx);
+  if (!key) return [];
+  const d = DATA.details[key];
+  if (d && Array.isArray(d.vids) && d.vids.length) {
+    return d.vids.map((x) => ({ g: String(x.g || ''), r: x.r || '', d: x.d || '', o: x.o || '', v: x.v || '' }))
+      .filter((x) => ytVideoURL(x.v));
+  }
+  const vv = (pIdx(key) || {}).vv;
+  if (Array.isArray(vv) && vv.length >= 4) {
+    const one = { g: String(vv[0] || ''), r: vv[1] || '', d: vv[2] || '', o: '', v: vv[3] || '' };
+    return ytVideoURL(one.v) ? [one] : [];
+  }
+  if (typeof vv === 'string' && ytVideoURL(vv)) return [{ g: '', r: '', d: '', o: '', v: vv }];
+  return [];
+}
+
+/** 영상 1건의 버튼 문구 — '제주컵 · 64강' */
+function videoWhere(x) {
+  return [tourLabel(x.g), x.r].filter(Boolean).join(' · ');
+}
+
+/** 선수 상세용 — 최근 시합 영상 목록(최대 3건). 없으면 아무것도 그리지 않는다 */
+function videoListHTML(idx) {
+  const list = recentVideos(idx);
+  if (!list.length) return '';
+  return `<div class="vidlist">` + list.map((x, i) => {
+    const url = ytVideoURL(x.v);
+    const w = videoWhere(x);
+    return `<a class="video-real" href="${url}" target="_blank" rel="noopener noreferrer">` +
+      `<span class="vi">▶</span><b>${i === 0 ? '최근 시합 영상' : '시합 영상'}</b>` +
+      `<s>${esc(w)}${x.o ? ` · vs ${esc(x.o)}` : ''}</s>` +
+      `${x.d ? `<em>${esc(String(x.d).slice(2).replace(/-/g, '.'))}</em>` : ''}</a>`;
+  }).join('') + `</div>`;
 }
 
 /* ---------------------------------------------------------------- tab switching */
@@ -1145,7 +1209,7 @@ function refreshPickCard(side) {
     return;
   }
   const p = pIdx(idx) || {};
-  // v24 — 이름 옆 ⚡ 다크호스 배지, 아래에 시합 영상 검색 바로가기
+  // v24 — 이름 옆 ⚡ 다크호스 배지 · v27 — 아래에 최근 실제 시합 영상 바로가기
   nameEl.innerHTML = esc(p.n || idx) + dhBadgeHTML(idx);
   const sG = (p.sw || 0) + (p.sl || 0);
   const seasonTxt = sG ? `${seasonYear()} ${p.sw}승${p.sl}패` : `${seasonYear()} 기록 없음`;
@@ -1155,9 +1219,19 @@ function refreshPickCard(side) {
     lrBadge(DATA.details[idx]);
   btn.classList.remove('empty');
   if (vid) {
-    vid.href = ytSearchURL(p.n, p.t);
-    vid.title = `${p.n || ''} 유튜브 시합 영상 검색`;
-    vid.classList.remove('hidden');
+    // v27 — 실제 시합 영상이 확인된 선수만 버튼을 띄운다(없으면 숨김)
+    const rv = recentVideos(idx)[0];
+    const url = rv ? ytVideoURL(rv.v) : '';
+    if (url) {
+      vid.href = url;
+      vid.innerHTML = `▶ 최근 시합 영상 <s>${esc(videoWhere(rv))}</s>`;
+      vid.title = `${p.n || ''} 최근 실제 시합 영상 — ${videoWhere(rv)}`;
+      vid.classList.remove('hidden');
+    } else {
+      vid.classList.add('hidden');
+      vid.removeAttribute('href');
+      vid.innerHTML = '';
+    }
   }
 }
 
@@ -2005,11 +2079,21 @@ function renderBracket(level) {
       }
       // 양쪽 선수가 다 있는 경기만 1:1 분석으로 열린다 — 그 카드에만 유도 표시를 붙인다
       const canOpen = !!(s.left && s.right);
+      // v27 — 실제 시합 영상이 확인된 경기만 '▶ 시합 영상'(정확한 시작 시점) 배지
+      const mvid = (m && m.vid) ? ytVideoURL(m.vid) : '';
+      const vidHTML = mvid
+        ? `<a class="mvid" href="${mvid}" target="_blank" rel="noopener noreferrer"` +
+          ` title="${esc(`${level.levelName || ''} ${m.roundName || ''} 실제 시합 영상 — 유튜브에서 이 경기부터 재생`)}">▶ 시합 영상</a>`
+        : '';
       const tapHint = canOpen ? '<span class="tap-hint">1:1 분석 ›</span>' : '';
-      const footHTML = (predBadge || tapHint) ? `<div class="mfoot">${predBadge}${tapHint}</div>` : '';
+      const footHTML = (predBadge || vidHTML || tapHint)
+        ? `<div class="mfoot">${predBadge}${vidHTML}${tapHint}</div>` : '';
 
       card.innerHTML = rowHTML(s.left, m ? m.left.name : '', 'L') + rowHTML(s.right, m ? m.right.name : '', 'R') +
         footHTML;
+      // 영상 배지는 카드(1:1 이동) 클릭과 겹치지 않게 따로 처리
+      const vidA = card.querySelector('.mvid');
+      if (vidA) vidA.addEventListener('click', (e) => e.stopPropagation());
       if (s.left && s.right) {
         card.title = '누르면 1:1 상세 분석';
         card.onclick = () => {
@@ -2619,6 +2703,16 @@ function openSupportMatch(meIdx, oppIdx) {
   pushHistory({ by: 0 });
 }
 
+/** 필승 서포트·상대 카드용 작은 영상 링크 — 실제 시합 영상이 없으면 빈 문자열 */
+function miniVideoHTML(idx, cls) {
+  const rv = recentVideos(idx)[0];
+  const url = rv ? ytVideoURL(rv.v) : '';
+  if (!url) return '';
+  const w = videoWhere(rv);
+  return `<a class="${cls || 'sr-vid'}" href="${url}" target="_blank" rel="noopener noreferrer"` +
+    ` title="${esc(`${w} 실제 시합 영상`)}">▶ 영상</a>`;
+}
+
 function renderSupportBody() {
   const body = $('#supBody');
   if (!body) return;
@@ -2653,14 +2747,17 @@ function renderSupportBody() {
   // 최대 고비
   if (path.hurdle) {
     const h = path.hurdle;
-    body.appendChild(el('div', 'sup-hurdle',
+    const hEl = el('div', 'sup-hurdle',
       '<span class="hwk">⚠️ 최대 고비</span>' +
       `<b>${esc(h.roundName)} ${esc(h.oppName)}${dhBadgeHTML(h.oppIdx)}</b>` +
       (h.oppTeam ? `<s>${esc(h.oppTeam)}</s>` : '') +
       '<span class="hmeta">' +
       `<span class="hp">예측 승률 ${Math.round(h.myP * 100)}%</span>` +
       (h.decided ? `<span class="hres ${h.won ? 'w' : 'l'}">실제 ${h.won ? '승' : '패'}</span>` : '') +
-      '</span>'));
+      '</span>' + miniVideoHTML(h.oppIdx, 'h-vid'));
+    body.appendChild(hEl);
+    const hvid = hEl.querySelector('.h-vid');
+    if (hvid) hvid.addEventListener('click', (e) => e.stopPropagation());
   }
 
   // 라운드별 경로 — level.roundNames를 그대로 따라간다(128강 대회도 전 라운드)
@@ -2672,7 +2769,7 @@ function renderSupportBody() {
       : r.status === 'bye' ? '부전' : r.status === 'wait' ? '미정' : '예측';
     const oppHTML = r.oppIdx
       ? `<div class="sr-opp"><span class="nm">${esc(r.oppName)}${dhBadgeHTML(r.oppIdx)}</span>` +
-        `<span class="tm">${esc(r.oppTeam || '')}</span></div>` +
+        `<span class="tm">${esc(r.oppTeam || '')}</span>${miniVideoHTML(r.oppIdx)}</div>` +
         `<div class="sr-chips">${supportChips(r.oppIdx).map(([c, t]) => `<span class="chip ${c}">${esc(t)}</span>`).join('')}</div>`
       : `<div class="sr-opp"><span class="nm dim">${r.status === 'bye' ? '부전 진출' : '상대 미정'}</span>` +
         `<span class="tm">${r.status === 'bye' ? '상대 없이 다음 라운드' : '앞 경기 결과에 따라'}</span></div>`;
@@ -2686,6 +2783,8 @@ function renderSupportBody() {
       row.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openSupportMatch(idx, r.oppIdx); } };
       row.setAttribute('role', 'button');
       row.tabIndex = 0;
+      const rv = row.querySelector('.sr-vid');
+      if (rv) rv.addEventListener('click', (e) => e.stopPropagation());
     }
     road.appendChild(row);
   });
@@ -2914,7 +3013,7 @@ function supportCardCanvas(level, idx) {
   g.fillStyle = '#8ea1c0'; g.font = `600 21px ${F}`;
   g.fillText('스포츠다이어리 유도 전산망 · 이 대회 전(as-of) 기준 · 좌우는 던지는 기술 방향', PAD, fy + 8);
   g.fillStyle = '#f6c445'; g.font = `800 22px ${F}`;
-  g.fillText('유도 승자예측 v24 · https://is.gd/n6V8Qs', PAD, fy + 42);
+  g.fillText('유도 승자예측 v27 · https://is.gd/n6V8Qs', PAD, fy + 42);
   const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '.');
   g.textAlign = 'right'; g.fillStyle = '#63748f'; g.font = `600 20px ${F}`;
   g.fillText(today, W - PAD, fy + 42);
@@ -3824,14 +3923,9 @@ async function openPlayer(idx, opts = {}) {
     <div><h2>${esc(p.n)}</h2><p>${esc([p.t, p.sdiv || p.div, p.slv || p.lv].filter(Boolean).join(' · '))}${p.b ? ` · ${p.b}년생` : ''}</p></div>`;
   box.appendChild(head);
 
-  // v24 — 🎥 시합 영상(유튜브) 원클릭 바로 찾기
-  const vid = el('a', 'video-search',
-    `🎥 시합 영상 검색 <s>유도 ${esc(p.n || '')} ${esc(p.t || '')}</s>`);
-  vid.href = ytSearchURL(p.n, p.t);
-  vid.target = '_blank';
-  vid.rel = 'noopener noreferrer';
-  vid.title = `${p.n || ''} 유튜브 시합 영상 검색`;
-  box.appendChild(vid);
+  // v27 — 실제 시합 영상(전산망 확인)만 연결. 없으면 아무것도 그리지 않는다.
+  const vidHTML = videoListHTML(idx);
+  if (vidHTML) box.appendChild(el('div', 'vidwrap', vidHTML));
 
   const stats = el('div', 'card rec-duo');
   const w = p.w, l = p.l;
@@ -4268,6 +4362,18 @@ async function fetchLiveLevel(gid, div, levelCode) {
   const level = buildLiveLevel(div, { code: levelCode, name: cat.LevelNm || levelCode, rglidx: rglidx },
     played, playerCount, draw);
   level._games = played.length;
+  // v27 — 저장 JSON에 있던 실제 시합 영상(vid)을 실시간 재구성 결과에 다시 붙인다
+  //        (전산망 API에는 영상 링크가 없어 그대로 두면 방금 동기화한 화면에서 영상 배지가 사라진다)
+  try {
+    const saved = findLevel(gid, div.code, levelCode);
+    if (saved && saved !== level && Array.isArray(saved.matches)) {
+      const vmap = {};
+      saved.matches.forEach((m) => { if (m && m.vid && m.gameNum) vmap[m.gameNum] = m.vid; });
+      if (Object.keys(vmap).length) {
+        level.matches.forEach((m) => { if (m && vmap[m.gameNum]) m.vid = vmap[m.gameNum]; });
+      }
+    }
+  } catch (e) { /* 영상 병합 실패는 화면을 막지 않는다 */ }
   return level;
 }
 

@@ -16,9 +16,9 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<meta name="app-version" content="25">
+<meta name="app-version" content="27">
 <link rel="preload" as="image" href="assets/hero-judo.webp" fetchpriority="high">
-<link rel="stylesheet" href="app.css?v=26">
+<link rel="stylesheet" href="app.css?v=27">
 </head>
 <body>
 <div id="app">
@@ -26,7 +26,7 @@
     <div class="brand" id="brandHome" role="button" tabindex="0" aria-label="대문으로 이동">
       <span class="logo" aria-hidden="true">🥋</span>
       <div class="brand-txt">
-        <h1>유도 승자예측 <span id="appVer" class="ver">v26</span></h1>
+        <h1>유도 승자예측 <span id="appVer" class="ver">v27</span></h1>
         <p id="syncline">전산망 동기화 중…</p>
       </div>
     </div>
@@ -43,7 +43,7 @@
         <div class="hero-shade" aria-hidden="true"></div>
         <div class="hero-inner">
           <span class="hero-kicker">JUDO WINNER PREDICTION</span>
-          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v26</span></h2>
+          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v27</span></h2>
           <p class="hero-sub">전산망 전적·기술 데이터로 승부를 읽습니다</p>
           <div class="hero-badges">
             <span class="hbadge live"><i aria-hidden="true"></i>실시간 동기화</span>
@@ -101,7 +101,7 @@
             <span class="pick-name" id="pickAName">선수를 선택하세요</span>
             <span class="pick-meta" id="pickAMeta">이름·소속·체급 검색</span>
           </button>
-          <a class="pick-video hidden" id="pickAVideo" target="_blank" rel="noopener noreferrer">🎥 시합 영상</a>
+          <a class="pick-video hidden" id="pickAVideo" target="_blank" rel="noopener noreferrer"></a>
         </div>
         <div class="vs-badge">VS</div>
         <div class="pick-card sideB">
@@ -110,7 +110,7 @@
             <span class="pick-name" id="pickBName">선수를 선택하세요</span>
             <span class="pick-meta" id="pickBMeta">이름·소속·체급 검색</span>
           </button>
-          <a class="pick-video hidden" id="pickBVideo" target="_blank" rel="noopener noreferrer">🎥 시합 영상</a>
+          <a class="pick-video hidden" id="pickBVideo" target="_blank" rel="noopener noreferrer"></a>
         </div>
       </div>
       <div class="quick-row" id="quickRow"></div>
@@ -313,6 +313,6 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script src="app.js?v=26"></script>
+<script src="app.js?v=27"></script>
 </body>
 </html>

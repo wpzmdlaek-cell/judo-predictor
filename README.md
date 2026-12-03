@@ -18,6 +18,55 @@ GitHub Actions(`.github/workflows/sync.yml`)가 **30분마다** 진행 중 대�
 (공개 프록시 corsproxy.io·codetabs·allorigins는 POST/응답이 모두 실패해 폴백으로 쓰지 않습니다.)
 실시간 조회가 실패하면 저장된 JSON만 갱신하고 그 사실을 토스트로 알립니다.
 
+### v27 — 실제 경기 시합 영상(경기 시작 시점)만 연결 (2026-12-04)
+
+**요청** — "영상은 실제 경기 시합 영상만 연결되게 해줘" → 대진표·1:1·선수 상세에서
+`유도 이름 소속` 유튜브 **일반 검색**(엉뚱한 영상)을 걷어내고, 스포츠다이어리 전산망이 가진
+**그 경기의 실제 영상 + 경기 시작 시점**만 연결.
+
+**전산망 확인(검증 완료)**
+
+- `GGameResultList.ashx` 응답에 `MediaLink`·`recordVideoSeq`가 있고, `recordVideoSeq`가 `'0'`이 아닌
+  경기는 `POST /M_Player/Ajax/record_video/match_video_info.asp`
+  (`{"gameLevelIdx":"<rglidx>","groupGameNum":"0","gameNum":"<GameNum>"}`)가
+  `{"state":"SUCCESS","video_info":[{"game_sTime":"2026-12-03 09:48:56","url_video":"https://www.youtube.com/watch?v=lMHjcbIvw0o","video_sTime":"2026-12-03 09:01:17"}]}`를 돌려준다.
+- 시작 초 = `game_sTime - video_sTime` → `https://www.youtube.com/watch?v=<ID>&t=<초>s`.
+  예: 제주컵 남중 -55kg 1회전(이예준 vs 고정규) → `lMHjcbIvw0o@2859` = 47분 39초 지점.
+
+**바꾼 것**
+
+1. **수집기(`scripts/sync_sportsdiary.py`)**
+   - `fetch_video()`/`fetch_videos()` — 영상이 있을 수 있는 경기(`recordVideoSeq≠0` 또는 `MediaLink`가 유튜브)만
+     `ThreadPoolExecutor`로 병렬 조회(기본 4). 응답은 `.cache-sd`에 저장.
+   - **이미 아는 경기는 다시 묻지 않는다** — 이전 수집본에 `vid`가 있으면 재사용(30분 주기 실행 부담 최소화).
+   - `matches[]`에 경량 필드 **`vid: "유튜브ID@시작초"`** 로 저장(부전·불참·자리표시자 경기 제외, 실패·영상 없음은 키 없음).
+   - `build_vids()` — 선수별 **최근 실제 시합 영상 최대 3건**(대회·라운드·날짜·상대)을 `data/player/{idx}.json`의 `vids`에,
+     `players.json`에는 최근 1건만 **`vv: [대회ID, 라운드, 날짜, "ID@초"]`** 로 경량 저장(3.7→3.9MB).
+   - `--videos-backfill` 모드 — 기존 대회 JSON에 영상만 채워 넣는다(시간 예산·캐시 TTL 인자).
+2. **프론트엔드(`app.js`·`app.css`)**
+   - `ytSearchURL()`(유튜브 일반 검색) **삭제** → `ytVideoURL()`·`recentVideos()`·`videoListHTML()`·`miniVideoHTML()`.
+   - **대진표 경기 카드**: 실제 영상이 있는 경기에만 **`▶ 시합 영상`** 배지 → 그 경기 시작 시점(`&t=초s`)으로 이동.
+     배지 클릭은 카드(1:1 분석 이동)로 번지지 않게 `stopPropagation`.
+   - **1:1 선수 카드**: `▶ 최근 시합 영상 (제주컵 · 64강)`, **선수 상세**: 최근 3건 목록,
+     **필승 서포트**: 라운드별 상대·최대 고비 옆 `▶ 영상` 링크. **영상이 없으면 버튼 자체를 그리지 않는다.**
+   - 실시간 전산망 동기화(`fetchLiveLevel`) 화면에서도 저장 JSON의 `vid`를 다시 붙여 배지가 사라지지 않게 했다.
+3. **데이터** — 최근 major 10개 대회에 실제 영상 **14,715경기** 반영
+   (512·514·540·527·536·529·555·561·521·525), 영상 보유 선수 **3,897명**.
+4. 버전 `v27` — `index.html` 상단·대문 배지, `app.css?v=27`·`app.js?v=27`, `sw.js` 캐시 `judo-predictor-v27`,
+   공략 카드 푸터 `유도 승자예측 v27`.
+
+**검증**
+
+```bash
+python3 scripts/predict_test.py            # 계산식 회귀(변경 없음 확인)
+LD_LIBRARY_PATH=/workspace/.cache/chromedeps/root/usr/lib/x86_64-linux-gnu \
+  python3 scripts/v27_local_check.py       # 로컬 390×844 — 배지 57/63·href &t=초s·1:1·상세·서포트·영상 없는 대회 0건
+LD_LIBRARY_PATH=/workspace/.cache/chromedeps/root/usr/lib/x86_64-linux-gnu \
+  python3 scripts/v27_live_check.py        # 라이브 v27 + downloads/judo_v27_real_video.png
+```
+
+- 스크린샷: `downloads/judo_v27_real_video.png` — 제주컵 남중 -55kg 대진표, 경기 카드마다 `▶ 시합 영상`.
+
 ### v26 — 상단 종별·체급을 바꾸면 '우리 팀' 검색·결과 자동 초기화 (2026-12-04)
 
 **요청** — "상단 종별·체급 드롭다운을 변경하면 열려 있던 우리 팀 최종 성적 / 메달 예측 선택이 자동으로 초기화(접힘)"
