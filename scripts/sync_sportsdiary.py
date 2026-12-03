@@ -181,6 +181,97 @@ def fetch_results(gid: str, team_gb: str, sex: str, level: str, rglidx: str) -> 
     return [g for g in arr if g.get("GameNum") and g.get("GameNum") != "0"]
 
 
+# ------------------------------------------------------------------ 실제 시합 영상(v27)
+# GGameResultList의 recordVideoSeq가 '0'이 아니거나 MediaLink가 유튜브 주소인 경기는
+# match_video_info.asp가 실제 유튜브 영상과 '경기 시작 시각'을 돌려준다.
+#   {"state":"SUCCESS","video_info":[{"game_sTime":"2026-12-03 09:48:56",
+#     "url_video":"https://www.youtube.com/watch?v=lMHjcbIvw0o",
+#     "video_sTime":"2026-12-03 09:01:17"}]}
+# 영상 링크는 '유튜브ID@시작초'로 짧게 남긴다(시작초 = game_sTime - video_sTime).
+VIDEO_API = "/M_Player/Ajax/record_video/match_video_info.asp"
+VIDEO_REF = "https://judo.sportsdiary.co.kr/M_Player/tournament/tourney.asp"
+
+
+def yt_id(url: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/|embed/|shorts/|live/)([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else ""
+
+
+def parse_video(raw: str, media_link: str = "") -> str | None:
+    """match_video_info.asp 응답 → '유튜브ID@시작초' (영상이 없으면 None)"""
+    try:
+        j = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    if str(j.get("state") or "").upper() != "SUCCESS":
+        return None
+    info = (j.get("video_info") or [{}])[0] or {}
+    vid = yt_id(info.get("url_video") or "") or yt_id(media_link)
+    if not vid:
+        return None
+    sec = 0
+    try:
+        gs = datetime.strptime(str(info.get("game_sTime") or ""), "%Y-%m-%d %H:%M:%S")
+        vs = datetime.strptime(str(info.get("video_sTime") or ""), "%Y-%m-%d %H:%M:%S")
+        sec = max(0, int((gs - vs).total_seconds()))
+    except Exception:  # noqa: BLE001
+        sec = 0
+    return f"{vid}@{sec}"
+
+
+def fetch_video(rglidx, game_num, media_link: str = "", ttl: float = 900) -> str | None:
+    """경기 1건의 실제 시합 영상 — 실패·영상 없음은 None(지어내지 않는다)"""
+    try:
+        raw = post_json(VIDEO_API, {"gameLevelIdx": str(rglidx), "groupGameNum": "0",
+                                    "gameNum": str(game_num)}, ref=VIDEO_REF, ttl=ttl)
+    except Exception:  # noqa: BLE001
+        with _cache_lock:
+            STATS["err"] += 1
+        return None
+    return parse_video(raw, media_link)
+
+
+def has_video_row(g: dict) -> bool:
+    """GGameResultList 한 행이 실제 영상을 가질 수 있는 경기인지(부전·불참 제외)"""
+    if not g.get("GameNum") or str(g.get("GameNum")) == "0":
+        return False
+    seq = str(g.get("recordVideoSeq") or "0").strip()
+    link = str(g.get("MediaLink") or "").strip()
+    return (seq not in ("", "0")) or bool(yt_id(link))
+
+
+def fetch_videos(rglidx, games: list[dict], prev: dict[int, str] | None = None,
+                 workers: int = 8, ttl: float = 900) -> dict[int, str]:
+    """경기 여러 건의 영상 링크를 병렬로 조회한다.
+
+    prev(이미 알고 있는 gameNum→vid)에 있는 경기는 다시 묻지 않는다 — 30분 주기 수집에서
+    같은 경기를 계속 조회하지 않도록. 실패한 경기는 조용히 건너뛴다.
+    """
+    prev = prev or {}
+    out: dict[int, str] = {}
+    todo = []
+    for g in games:
+        if not has_video_row(g):
+            continue
+        gn = int(g.get("GameNum"))
+        if gn in prev:
+            out[gn] = prev[gn]
+        else:
+            todo.append((gn, str(g.get("MediaLink") or "")))
+    if not todo:
+        return out
+    with ThreadPoolExecutor(max_workers=max(2, workers)) as ex:
+        futs = {ex.submit(fetch_video, rglidx, gn, ml, ttl): gn for gn, ml in todo}
+        for f, gn in futs.items():
+            try:
+                v = f.result()
+            except Exception:  # noqa: BLE001
+                v = None
+            if v:
+                out[gn] = v
+    return out
+
+
 def fetch_draw(gid: str, team_gb: str, sex: str, level: str) -> list[dict]:
     """대진표 슬롯 배치(GGameSearchList). 경기가 아직 시작되지 않은 체급도
     PlayerNum(=브래킷 슬롯 101~) 순서로 참가자가 이미 배치되어 있다.
@@ -437,7 +528,8 @@ def round_of(size: int, round_no: int) -> str:
 
 
 def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], player_count: int,
-                        draw: list[dict] | None = None) -> dict:
+                        draw: list[dict] | None = None,
+                        videos: dict[int, str] | None = None) -> dict:
     """경기 결과(GGameResultList) + 대진 슬롯(GGameSearchList)을 합쳐 브래킷을 만든다.
     아직 경기가 없는 1회전 슬롯도 대진표에 그대로 세운다(부전 슬롯 포함)."""
     draw = draw or []
@@ -496,8 +588,10 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
         both_real = real_side(ln, lname) and real_side(rn, rname)
         bye_text = ("부전" in lres or "불참" in lres or "부전" in rres or "불참" in rres)
         bye_row = bool(ph_num or not ln or not rn or (bye_text and not (both_real and winner)))
+        gn_cur = int(g.get("GameNum") or 0)
+        vid_cur = (videos or {}).get(gn_cur) if not bye_row else None
         matches.append({
-            "gameNum": int(g.get("GameNum") or 0),
+            "gameNum": gn_cur,
             "round": rnd,
             "matchIndex": mindex,
             "date": (g.get("GameDay") or "")[:10],
@@ -515,6 +609,8 @@ def build_level_bracket(gid: str, div: dict, level: dict, games: list[dict], pla
             "method": method_from(lres or rres),
             "roundName": round_of(size, rnd),
             "bye": True if bye_row else None,
+            # v27 — 실제 시합 영상이 확인된 경기만 '유튜브ID@시작초'를 남긴다(없으면 키 없음)
+            **(({"vid": vid_cur}) if vid_cur else {}),
         })
 
     # --- 대진 슬롯 채우기: 1회전 (101,102), (103,104) … 짝 중 아직 경기 기록이 없는 슬롯
@@ -663,6 +759,19 @@ def write_tournament(data: dict) -> None:
         os.remove(legacy)
 
 
+def prev_videos(prev: dict | None) -> dict[str, dict[int, str]]:
+    """이전 수집본에서 이미 확인된 경기 영상 {체급코드: {gameNum: 'ID@초'}}"""
+    out: dict[str, dict[int, str]] = {}
+    if not prev:
+        return out
+    for _dv, lv in _iter_levels(prev):
+        m = {int(x["gameNum"]): x["vid"] for x in (lv.get("matches") or [])
+             if x.get("vid") and x.get("gameNum")}
+        if m:
+            out[str(lv.get("levelCode"))] = m
+    return out
+
+
 def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
                 only: set[str] | None = None, level_workers: int = 1) -> dict:
     now = datetime.now(KST)
@@ -691,6 +800,7 @@ def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
             if not fresh and last:
                 collected[gid] = prev
                 continue
+        known_v = prev_videos(prev)
         data = {"id": gid, "name": t["name"], "year": t["year"], "divisions": []}
         last_day = ""
         for div_code, div_name in fetch_divisions(gid):
@@ -723,7 +833,15 @@ def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
                     draw = []
                 if not games and not level["playerCount"] and not draw:
                     return None
-                return build_level_bracket(gid, div, level, games, level["playerCount"], draw)
+                # v27 — 실제 시합 영상(match_video_info.asp). 이미 아는 경기는 다시 묻지 않는다.
+                try:
+                    vmap = fetch_videos(level["rglidx"], games,
+                                        prev=known_v.get(str(level["code"])) or {},
+                                        workers=max(2, min(4, level_workers if level_workers > 1 else 4)))
+                except Exception as e:  # noqa: BLE001
+                    print(f"  ! {gid} {level['name']} 영상 실패 {e}", flush=True)
+                    vmap = {}
+                return build_level_bracket(gid, div, level, games, level["playerCount"], draw, vmap)
 
             if level_workers > 1 and len(catalog) > 1:
                 with ThreadPoolExecutor(max_workers=level_workers) as ex:
@@ -746,7 +864,9 @@ def collect_all(refresh_recent_days: int = 45, skip_old: bool = True,
         collected[gid] = data
         print(f"[{n}/{len(tournaments)}] {gid} {t['name'][:34]} "
               f"divs={len(data['divisions'])} levels={sum(len(d['levels']) for d in data['divisions'])} "
-              f"games={data['gameCount']}", flush=True)
+              f"games={data['gameCount']} "
+              f"vids={sum(1 for dd in data['divisions'] for ll in dd['levels'] for mm in ll['matches'] if mm.get('vid'))}",
+              flush=True)
     return collected
 
 
@@ -1485,6 +1605,133 @@ def build_tours(collected: dict) -> dict:
     return out
 
 
+def build_vids(collected: dict) -> dict[str, list[dict]]:
+    """선수별 '최근 실제 시합 영상' 최대 3건 — 최신 경기부터.
+
+    반환 {idx: [{"g": 대회ID, "r": 라운드, "d": 날짜, "o": 상대이름, "v": "ID@초"}, …]}
+    부전·불참·자리표시자 경기와 영상이 없는 경기는 제외한다.
+    """
+    rows: dict[str, list[dict]] = {}
+    for gid, d in collected.items():
+        for _dv, lv in _iter_levels(d):
+            for m in lv.get("matches") or []:
+                if not m.get("vid") or not m.get("winner") or m.get("bye"):
+                    continue
+                L, R = m.get("left") or {}, m.get("right") or {}
+                if not L.get("idx") or not R.get("idx"):
+                    continue
+                if _is_placeholder_name(L.get("name")) or _is_placeholder_name(R.get("name")):
+                    continue
+                for me, opp in ((L, R), (R, L)):
+                    rows.setdefault(str(me["idx"]), []).append({
+                        "g": str(gid), "r": m.get("roundName") or "", "d": m.get("date") or "",
+                        "o": opp.get("name") or "", "v": m["vid"],
+                    })
+    out: dict[str, list[dict]] = {}
+    for idx, arr in rows.items():
+        # 같은 경기가 두 번 들어가지 않게(영상 링크 기준) 제거하고 최신순으로
+        uniq, seen = [], set()
+        for x in sorted(arr, key=lambda x: (x["d"], x["g"].zfill(6)), reverse=True):
+            k = (x["v"], x["g"])
+            if k in seen:
+                continue
+            seen.add(k)
+            uniq.append(x)
+        out[idx] = uniq[:3]
+    return out
+
+
+def apply_vids(det_dir: str, vids: dict) -> int:
+    """선수 상세 파일에 최근 시합 영상(vids)을 반영한다 — 바뀐 파일만 다시 쓴다."""
+    n = 0
+    for name in sorted(os.listdir(det_dir)) if os.path.isdir(det_dir) else []:
+        if not name.endswith(".json"):
+            continue
+        idx = name[:-5]
+        want = vids.get(idx)
+        if not want:
+            continue
+        fp = os.path.join(det_dir, name)
+        try:
+            with open(fp, encoding="utf-8") as f:
+                detail = json.load(f)
+        except Exception:  # noqa: BLE001
+            continue
+        if detail.get("vids") == want:
+            continue
+        detail["vids"] = want
+        with open(fp, "w", encoding="utf-8") as f:
+            json.dump(detail, f, ensure_ascii=False, separators=(",", ":"))
+        n += 1
+    return n
+
+
+def backfill_videos(only: set[str] | None = None, workers: int = 8,
+                    ttl: float = 86400, budget_s: int = 900) -> tuple[int, int]:
+    """이미 저장된 대회 JSON에 실제 시합 영상(vid)을 채워 넣는다.
+
+    영상 정보 엔드포인트는 v27 이전 수집본에 없으므로, 경기 결과(GGameResultList)의
+    recordVideoSeq를 기준으로 영상이 있는 경기만 다시 묻고 matches에 vid를 붙인다.
+    반환 (영상이 새로 붙은 경기 수, 다시 쓴 대회 파일 수).
+    """
+    t0 = time.time()
+    base = os.path.join(DATA, "matches")
+    added = written = 0
+    for gid in sorted(os.listdir(base) if os.path.isdir(base) else []):
+        if not gid.isdigit() or (only and gid not in only):
+            continue
+        pdir = os.path.join(base, gid)
+        if not os.path.isdir(pdir):
+            continue
+        for fp in sorted(os.listdir(pdir)):
+            if time.time() - t0 > budget_s:
+                print(f"[!] 영상 보강 시간 예산({budget_s}s) 초과 — 다음 실행에서 이어서", flush=True)
+                return added, written
+            if not fp.endswith(".json"):
+                continue
+            path = os.path.join(pdir, fp)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    chunk = json.load(f)
+            except Exception:  # noqa: BLE001
+                continue
+            dv = chunk.get("division") or {}
+            div = dv.get("code")
+            # 종별 코드 끝자리로 성별을 정한다(21001 남중 / 21002 여중)
+            sex = "Woman" if str(div or "").endswith("2") else "Man"
+            changed = False
+            for lv in dv.get("levels") or []:
+                rgl = lv.get("rglidx")
+                if not rgl:
+                    continue
+                try:
+                    games = fetch_results(gid, div, sex, lv.get("levelCode"), rgl)
+                except Exception:  # noqa: BLE001
+                    games = []
+                if not games:
+                    continue
+                prev = {int(m["gameNum"]): m["vid"] for m in lv.get("matches") or []
+                        if m.get("vid") and m.get("gameNum")}
+                vmap = fetch_videos(rgl, games, prev=prev, workers=workers, ttl=ttl)
+                if not vmap:
+                    continue
+                for m in lv.get("matches") or []:
+                    v = vmap.get(int(m.get("gameNum") or 0))
+                    if not v or m.get("vid") == v:
+                        continue
+                    if m.get("bye"):
+                        continue
+                    m["vid"] = v
+                    added += 1
+                    changed = True
+            if changed:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(chunk, f, ensure_ascii=False, separators=(",", ":"))
+                written += 1
+    print(f"[i] 영상 보강 완료 — vid {added}건 · 파일 {written}개 ({time.time() - t0:.0f}s)", flush=True)
+    return added, written
+
+
 def apply_tours(det_dir: str, tours: dict, only_existing: bool = True) -> int:
     """선수 상세 파일에 tours(대회 단위 전적)를 반영한다 — 바뀐 파일만 다시 쓴다."""
     n = 0
@@ -1789,6 +2036,51 @@ def quick_targets(days: int) -> set[str]:
     return out
 
 
+def _load_all_tournaments() -> dict[str, dict]:
+    """저장된 모든 대회 파일을 읽어 수집본과 같은 모양으로 돌려준다(영상 보강 후 재계산용)."""
+    out: dict[str, dict] = {}
+    base = os.path.join(DATA, "matches")
+    for name in sorted(os.listdir(base) if os.path.isdir(base) else []):
+        gid = name[:-5] if name.endswith(".json") else name
+        if not gid.isdigit():
+            continue
+        d = load_prev(gid)
+        if d:
+            out[str(gid)] = d
+    return out
+
+
+def _apply_index_vv(vids: dict) -> int:
+    """players.json 각 선수에 최근 시합 영상 1건을 경량으로 남긴다.
+    `vv = [대회ID, 라운드, 날짜, 'ID@초']` — 앱의 1:1 카드·선수 상세가 상세 파일을
+    기다리지 않고 바로 버튼을 그릴 수 있게(players.json 용량은 한 건으로 제한)."""
+    path = os.path.join(DATA, "players.json")
+    if not os.path.exists(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as f:
+            index = json.load(f)
+    except Exception:  # noqa: BLE001
+        return 0
+    n = 0
+    for idx, entry in index.items():
+        arr = vids.get(idx) or []
+        want = ([arr[0]["g"], arr[0]["r"], arr[0]["d"], arr[0]["v"]] if arr else None)
+        if want is None:
+            if "vv" in entry:
+                entry.pop("vv", None)
+                n += 1
+            continue
+        if entry.get("vv") != want:
+            entry["vv"] = want
+            n += 1
+    if n:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
+    print(f"[i] players.json vv {n}명 갱신", flush=True)
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="오래된 대회까지 다시 수집")
@@ -1829,7 +2121,26 @@ def main():
                     help="--lr-backfill 시간 예산(초)")
     ap.add_argument("--lr-refresh", action="store_true",
                     help="--lr-backfill: 이미 있는 선수도 다시 받는다(기술 기록 증분 반영)")
+    ap.add_argument("--videos-backfill", action="store_true",
+                    help="저장된 대회 JSON에 실제 시합 영상(vid)만 채워 넣는다")
+    ap.add_argument("--video-budget", type=int, default=900,
+                    help="--videos-backfill 시간 예산(초)")
+    ap.add_argument("--video-ttl", type=int, default=86400,
+                    help="--videos-backfill: 영상 응답 재사용 시간(초)")
     args = ap.parse_args()
+
+    if args.videos_backfill:
+        only_v = {x.strip() for x in args.only.split(",") if x.strip()} or None
+        backfill_videos(only=only_v, workers=max(2, args.workers),
+                        ttl=args.video_ttl, budget_s=args.video_budget)
+        # 영상만 붙인 경우에도 선수 상세의 vids·players.json의 vv는 다시 맞춰 둔다
+        vids = build_vids(_load_all_tournaments())
+        det_dir = os.path.join(DATA, "player")
+        n_det = apply_vids(det_dir, vids)
+        if n_det:
+            print(f"[i] 선수 상세 vids {n_det}명 갱신", flush=True)
+        _apply_index_vv(vids)
+        return
 
     if args.lr_backfill:
         os.makedirs(DATA, exist_ok=True)
@@ -1982,6 +2293,11 @@ def main():
     # 선수별 대회 단위 전적 — 대회 전 기준(as-of) 예측이 '그 대회 이전' 기록만 쓰게 한다
     tours = build_tours(collected)
     print(f"[i] 대회 단위 전적 {len(tours)}명", flush=True)
+    # v27 — 선수별 최근 실제 시합 영상(최대 3건)
+    vids = build_vids(collected)
+    print(f"[i] 시합 영상 보유 선수 {len(vids)}명 "
+          f"(경기 {sum(1 for dd in collected.values() for _dv, ll in _iter_levels(dd) for mm in ll['matches'] if mm.get('vid'))}건)",
+          flush=True)
 
     # 선수별 승리 방식 분포(한판/절반/지도/기타) — 대진표·상성 계산에 쓴다
     wm: dict[str, dict] = {}
@@ -2059,6 +2375,10 @@ def main():
     touch = apply_tours(det_dir, tours)
     if touch:
         print(f"[i] tours 보강 {touch}명", flush=True)
+    # 이번에 다시 받지 않은 상세 파일에도 최근 시합 영상을 맞춰 둔다.
+    touch_v = apply_vids(det_dir, vids)
+    if touch_v:
+        print(f"[i] vids 보강 {touch_v}명", flush=True)
 
     for idx, v in wm.items():
         if idx in index and "wm" not in index[idx]:
@@ -2082,6 +2402,13 @@ def main():
                                 "div": "남자중학부", "lv": None, "tg": "21001", "det": 0}
             except Exception as e:  # noqa: BLE001
                 print(f"  ! 고정 선수 {fixed} 실패 {e}", flush=True)
+
+    # v27 — players.json에는 최근 시합 영상 1건만 경량으로(`vv`) 실어 1:1 카드가 바로 뜨게 한다.
+    for e in index.values():
+        e.pop("vv", None)
+    for idx, arr in vids.items():
+        if idx in index and arr:
+            index[idx]["vv"] = [arr[0]["g"], arr[0]["r"], arr[0]["d"], arr[0]["v"]]
 
     # 선수 DB 랭킹 점수 — 당해 시즌(2026) 전국 엘리트 입상 + 시즌 승률 + 시즌 경기량
     tmeta = {t["id"]: {"name": t["name"], "lastGameDay": t.get("lastGameDay")} for t in tindex}
