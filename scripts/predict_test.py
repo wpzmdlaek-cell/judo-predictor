@@ -232,6 +232,25 @@ LR_CASES = [
     ('44065', '양쪽 구사', 45),
     ('60387', '좌측 주력', 80),
     ('28707', '우측 주력', 24),
+    # v23 — 6:4 기준: 40~60%만 양쪽 구사, 6:4를 넘으면 그쪽 주력
+    ('43548', '양쪽 구사', 60),      # 김소유 좌 9 · 우 6 (6:4 경계)
+    ('43296', '양쪽 구사', 40),      # 임창현 좌 6 · 우 9 (4:6 경계)
+    ('56885', '좌측 주력', 70),      # 박규민 좌 7 · 우 3 (7:3)
+    ('51972', '우측 주력', 30),      # 서준범 좌 16 · 우 37 (3:7)
+]
+
+# v23 6:4 경계 단위 확인 — [좌득, 우득] → 기대 라벨, 좌% (표본 3회 미만은 판정 보류)
+LR_BOUNDS = [
+    ([6, 4], '양쪽 구사', 60),
+    ([4, 6], '양쪽 구사', 40),
+    ([5, 6], '양쪽 구사', 45),
+    ([7, 5], '양쪽 구사', 58),
+    ([8, 2], '좌측 주력', 80),
+    ([7, 3], '좌측 주력', 70),
+    ([6, 3], '좌측 주력', 67),
+    ([2, 8], '우측 주력', 20),
+    ([3, 7], '우측 주력', 30),
+    ([3, 8], '우측 주력', 27),
 ]
 LR_SMALL = '71556'     # 표본 1회 — 성향을 단정하지 않아야 한다
 
@@ -313,12 +332,28 @@ def check_lr(ctx):
     ok_small = small['t'] is None
     print(f"  - {pName(ctx, LR_SMALL)}[{LR_SMALL}] 표본 1회 → "
           f"{'판정 보류 OK' if ok_small else '*** FAIL(성향 단정) ***'}")
+    # v23 — 6:4 경계: 40~60%는 양쪽 구사, 6:4를 넘으면 그쪽 주력
+    ctx.set('__bounds', json.dumps([b[0] for b in LR_BOUNDS]))
+    got = json.loads(ctx.eval("""(function(){
+      return JSON.stringify(JSON.parse(__bounds).map(function(c){
+        var t = lrTendency({ lr: [c[0], c[1], 0, 0], lr_list: [] });
+        return { label: t && t.label, lp: t && t.lp, rp: t && t.rp, cls: t && t.cls };
+      }));
+    })()"""))
+    print('')
+    print('■ 좌우 6:4 경계 판정 (v23)')
+    ok_bound = True
+    for (lr, label, lp), g in zip(LR_BOUNDS, got):
+        good = g['label'] == label and g['lp'] == lp
+        ok_bound = ok_bound and good
+        print(f"  - 좌 {lr[0]} · 우 {lr[1]} → {g['label']}(좌 {g['lp']}%/우 {g['rp']}%) "
+              f"기대 {label}(좌 {lp}%) → {'OK' if good else '*** FAIL ***'}")
     # 김민수 업어치기 좌 5 · 우 1 (iSkillResult 업어치기 6회와 합이 맞아야 한다)
     js_detail(ctx, '39842')
     r = json.loads(ctx.eval("JSON.stringify({t:lrSideText(JSON.parse(__d),'업어치기','win')})"))
     ok_tech = r['t'] == '좌 5 · 우 1'
     print(f"  - 김민수 업어치기 표기 '{r['t']}' → {'OK' if ok_tech else '*** FAIL ***'}")
-    return ok and ok_small and ok_tech
+    return ok and ok_small and ok_tech and ok_bound
 
 
 def show(ctx, a, b, desc, chk):
