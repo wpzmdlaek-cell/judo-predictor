@@ -16,9 +16,9 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<meta name="app-version" content="21">
+<meta name="app-version" content="23">
 <link rel="preload" as="image" href="assets/hero-judo.webp" fetchpriority="high">
-<link rel="stylesheet" href="app.css?v=22">
+<link rel="stylesheet" href="app.css?v=23">
 </head>
 <body>
 <div id="app">
@@ -26,7 +26,7 @@
     <div class="brand" id="brandHome" role="button" tabindex="0" aria-label="대문으로 이동">
       <span class="logo" aria-hidden="true">🥋</span>
       <div class="brand-txt">
-        <h1>유도 승자예측 <span id="appVer" class="ver">v22</span></h1>
+        <h1>유도 승자예측 <span id="appVer" class="ver">v23</span></h1>
         <p id="syncline">전산망 동기화 중…</p>
       </div>
     </div>
@@ -43,7 +43,7 @@
         <div class="hero-shade" aria-hidden="true"></div>
         <div class="hero-inner">
           <span class="hero-kicker">JUDO WINNER PREDICTION</span>
-          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v22</span></h2>
+          <h2 class="hero-title">유도 승자예측 <span class="hero-ver">v23</span></h2>
           <p class="hero-sub">전산망 전적·기술 데이터로 승부를 읽습니다</p>
           <div class="hero-badges">
             <span class="hbadge live"><i aria-hidden="true"></i>실시간 동기화</span>
@@ -220,6 +220,20 @@
             <div id="medalRowActual" class="medal-row"></div>
           </section>
         </div>
+
+        <!-- v23 — 대진표에서 내 선수를 고르면 결승까지 맞춤 필승 서포트 -->
+        <div class="support card" id="supportCard">
+          <h2 class="card-h">🥋 내 선수 맞춤 필승 서포트 <span class="hint" id="supHint">이름을 넣으면 결승까지 상대·공략</span></h2>
+          <div class="sup-pick">
+            <input id="supInput" type="search" list="supList" placeholder="내 선수 이름 (예: 박준현)"
+                   autocomplete="off" autocapitalize="off" enterkeyhint="search" aria-label="내 선수 이름">
+            <datalist id="supList"></datalist>
+            <button type="button" id="supClear" class="ghost-btn hidden" aria-label="내 선수 지우기">✕</button>
+          </div>
+          <div id="supCands" class="sup-cands hidden"></div>
+          <div id="supBody" class="sup-body"></div>
+        </div>
+
         <div class="bracket-nav">
           <div class="round-nav" id="roundNav" aria-label="라운드 빠른 이동"></div>
           <div class="bracket-hint">
@@ -270,6 +284,6 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
-<script src="app.js?v=22"></script>
+<script src="app.js?v=23"></script>
 </body>
 </html>

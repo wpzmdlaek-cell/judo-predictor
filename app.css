@@ -848,3 +848,134 @@ select, input { font: inherit; color: inherit; }
 .rec-line { margin-top: 5px; font-size: 10.5px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
 .rec-line b { color: #e8eefc; font-weight: 800; }
 @media (max-width: 359px) { .rec-big { font-size: 13px; } .rec-big b { font-size: 18px; } }
+
+/* ==========================================================
+   v23 — 대진표 '내 선수 맞춤 필승 서포트' · 내 경기 하이라이트
+   ========================================================== */
+.support { padding: 13px 13px 11px; }
+.support .card-h { margin-bottom: 9px; }
+.sup-pick { display: flex; align-items: center; gap: 8px; }
+.sup-pick input {
+  flex: 1 1 auto; min-width: 0;
+  background: #0d1728; border: 1px solid var(--line); color: var(--txt);
+  border-radius: 11px; padding: 10px 12px; font-size: 14px; font-weight: 700;
+  appearance: none;
+}
+.sup-pick input::placeholder { color: #5c6f8c; font-weight: 600; }
+.sup-pick input:focus { outline: none; border-color: #2b6a94; box-shadow: 0 0 0 2px rgba(56, 189, 248, .18); }
+/* 브라우저 기본 지우기(✕)는 숨긴다 — 옆의 지우기 버튼 하나만 쓴다 */
+.sup-pick input::-webkit-search-cancel-button,
+.sup-pick input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
+.sup-pick .ghost-btn { width: 38px; height: 38px; font-size: 14px; }
+
+.sup-cands { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.sup-cand {
+  display: inline-flex; align-items: baseline; gap: 5px;
+  background: #0f1a2b; border: 1px solid #22314a; border-radius: 999px;
+  padding: 5px 10px; font-size: 12px; font-weight: 800; color: #dbeafe;
+  max-width: 100%; overflow: hidden;
+}
+.sup-cand s { text-decoration: none; font-size: 10.5px; font-weight: 600; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sup-cand:active { background: #16375a; border-color: #2b5a86; }
+.sup-none { margin: 0; font-size: 11.5px; color: var(--dim); line-height: 1.5; }
+
+.sup-body { margin-top: 10px; }
+.sup-empty {
+  font-size: 11.5px; line-height: 1.6; color: #8ea1c0;
+  background: #0c1626; border: 1px dashed #22314a; border-radius: 12px; padding: 11px 12px;
+}
+.sup-empty b { color: #dbeafe; }
+
+.sup-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sup-who { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sup-who b { font-size: 17px; font-weight: 900; letter-spacing: -.01em; color: #e8eefc; }
+.sup-who span { font-size: 10.5px; color: var(--dim); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sup-state {
+  flex: none; font-size: 10.5px; font-weight: 800; letter-spacing: .01em;
+  padding: 3px 8px; border-radius: 999px;
+  color: #7dd3fc; background: rgba(56, 189, 248, .14); border: 1px solid rgba(56, 189, 248, .4);
+}
+.sup-state.gold { color: #fcd34d; background: rgba(246, 196, 69, .14); border-color: rgba(246, 196, 69, .45); }
+.sup-state.silver { color: #e2e8f0; background: rgba(203, 213, 225, .12); border-color: rgba(203, 213, 225, .35); }
+.sup-state.out { color: #94a3b8; background: rgba(148, 163, 184, .1); border-color: rgba(148, 163, 184, .28); }
+.sup-state.live { color: #86efac; background: rgba(52, 211, 153, .12); border-color: rgba(52, 211, 153, .35); }
+
+.sup-hurdle {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+  margin-top: 9px; padding: 9px 11px; border-radius: 12px;
+  background: linear-gradient(150deg, #2a1d12, #191426);
+  border: 1px solid #6b4a1e;
+  font-size: 11.5px; line-height: 1.45; color: #f7d7a8;
+}
+.sup-hurdle .hwk { font-weight: 900; color: #fbbf24; flex: none; }
+.sup-hurdle b { font-size: 12.5px; color: #fff1d6; font-weight: 900; }
+.sup-hurdle s { text-decoration: none; font-size: 10.5px; color: #c9a97a; }
+.sup-hurdle .hmeta { margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 5px; }
+.sup-hurdle .hp { font-weight: 900; color: #fcd34d; font-variant-numeric: tabular-nums; }
+.sup-hurdle .hres { flex: none; font-size: 10px; font-weight: 800; border-radius: 999px; padding: 1px 6px; }
+.sup-hurdle .hres.w { color: #86efac; background: rgba(52, 211, 153, .14); border: 1px solid rgba(52, 211, 153, .4); }
+.sup-hurdle .hres.l { color: #fda4af; background: rgba(244, 63, 94, .14); border: 1px solid rgba(244, 63, 94, .38); }
+
+.sup-road { display: grid; gap: 6px; margin-top: 10px; }
+.sup-row {
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) 52px 12px;
+  align-items: center; gap: 8px;
+  background: #0e1828; border: 1px solid var(--line); border-radius: 12px;
+  padding: 8px 9px; min-width: 0;
+}
+.sup-row.tap { cursor: pointer; }
+.sup-row.tap:active { transform: scale(.99); background: #12213a; }
+.sup-row.win { border-color: #2b5a44; }
+.sup-row.loss { border-color: #5a2b34; opacity: .92; }
+.sup-row.bye { opacity: .78; }
+.sup-row.wait { border-style: dashed; }
+.sr-r {
+  font-size: 11px; font-weight: 900; color: #9ad4ff; text-align: center;
+  background: #12283f; border: 1px solid #1f4b6b; border-radius: 8px; padding: 3px 2px;
+  letter-spacing: -.02em; white-space: nowrap;
+}
+.sup-row.win .sr-r { color: #fcd34d; background: #2a2312; border-color: #6b541e; }
+.sup-row.loss .sr-r { color: #cbd5e1; background: #1a1f2c; border-color: #3a4256; }
+.sr-mid { min-width: 0; }
+.sr-opp { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.sr-opp .nm { font-size: 13px; font-weight: 800; color: #e8eefc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr-opp .nm.dim { color: #6d81a0; font-weight: 700; font-size: 12px; }
+.sr-opp .tm { font-size: 10px; color: var(--dim); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sr-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.sr-chips .chip {
+  font-size: 9.5px; font-weight: 700; line-height: 1.35; border-radius: 6px;
+  padding: 1px 5px; border: 1px solid transparent; white-space: nowrap;
+}
+.sr-chips .chip.dir { color: #a5c8ff; background: rgba(56, 120, 248, .12); border-color: rgba(56, 120, 248, .3); }
+.sr-chips .chip.warn { color: #fda4af; background: rgba(244, 63, 94, .12); border-color: rgba(244, 63, 94, .3); }
+.sr-chips .chip.hit { color: #fcd34d; background: rgba(246, 196, 69, .12); border-color: rgba(246, 196, 69, .32); }
+.sr-p { text-align: right; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.sr-p b { display: block; font-size: 14px; font-weight: 900; color: #e8eefc; }
+.sr-p span { font-size: 9px; color: var(--dim); font-weight: 700; }
+.sup-row.win .sr-p b { color: #fcd34d; }
+.sup-row.loss .sr-p b { color: #9fb0c9; }
+.sup-row.pred .sr-p b { color: #7dd3fc; }
+.sr-go { color: #4b6b8f; font-size: 15px; font-weight: 900; text-align: right; }
+.sup-row.tap .sr-go { color: #7dd3fc; }
+
+.sup-ref {
+  margin-top: 8px; font-size: 10.5px; line-height: 1.55; color: #8ea1c0;
+  background: #0c1626; border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px;
+}
+.sup-ref span { font-weight: 800; color: #c9d6ea; }
+.sup-foot { margin: 9px 0 0; font-size: 10px; line-height: 1.55; color: var(--dim); }
+
+/* 대진표에서 내 선수가 속한 경기 — 은은한 금빛 테두리 */
+.match.mine {
+  border-color: rgba(246, 196, 69, .55);
+  background: linear-gradient(180deg, #1a1b18, #101a2c);
+  box-shadow: 0 0 0 1px rgba(246, 196, 69, .18), 0 6px 16px rgba(246, 196, 69, .07);
+}
+.match .mrow.mine .nm { color: #ffe08a; font-weight: 900; }
+.match .mrow.mine .seed { color: #c9a248; }
+
+@media (max-width: 359px) {
+  .sup-row { grid-template-columns: 38px minmax(0, 1fr) 46px 10px; gap: 6px; }
+  .sr-opp .tm { display: none; }
+  .sup-who b { font-size: 16px; }
+}
