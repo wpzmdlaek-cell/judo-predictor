@@ -1635,9 +1635,13 @@ function buildTree(level, opts) {
     slots[r - 1][i].actual = ignoreActual ? null : m;
     if (!ignoreActual || r === 1) {
       // 예측 트리에서는 '불참자/미정' 자리표시자를 빈 자리로 본다(예상 메달에 섞이지 않게).
+      // v18 — 자리표시자는 idx가 '0'으로 오기도 한다(#0 불참자). 숫자 0·101 미만 idx도 빈 자리.
       const slotIdx = (side) => {
         const sd = m[side] || {};
-        return ignoreActual && isNoShow(sd.name) ? null : (sd.idx || null);
+        const badIdx = !sd.idx || String(sd.idx) === '0';
+        const badNum = sd.num != null && Number(sd.num) < 101;
+        if (badIdx || badNum || isNoShow(sd.name)) return null;
+        return sd.idx;
       };
       slots[r - 1][i].left = slotIdx('left');
       slots[r - 1][i].right = slotIdx('right');
@@ -1653,8 +1657,10 @@ function buildTree(level, opts) {
       let winnerIdx = null;
       if (s.actual && s.actual.bye) {
         // 대진표상 부전(한 명만 배치) — 그 선수가 다음 라운드로 올라간다
-        winnerIdx = s.actual.winner === 'L' ? s.left : s.right;
-        s.pred = { decided: true, bye: true, p: null };
+        // 양쪽 다 불참(수신 무효)이면 올라갈 사람이 없다
+        winnerIdx = s.actual.winner
+          ? (s.actual.winner === 'L' ? s.left : s.right) : null;
+        s.pred = { decided: true, bye: true, none: !winnerIdx, p: null };
       } else if (s.actual && s.actual.winner) {
         winnerIdx = s.actual.winner === 'L' ? s.left : s.right;
         s.pred = { decided: true, actual: true, p: null };
@@ -1695,7 +1701,8 @@ function renderBracket(level) {
     if (!shown.length) continue;
     const col = el('div', 'round-col');
     // 같은 슬롯에 기록이 여러 건이어도 한 경기이므로 슬롯(matchIndex) 기준으로 센다('2/1' 방지)
-    const done = new Set(level.matches.filter((m) => m.round === r && m.winner && !m.bye)
+    const done = new Set(level.matches.filter((m) => m.round === r && m.winner && !m.bye
+      && !matchHasPlaceholder(m))
       .map((m) => String(m.matchIndex))).size;
     const byeN = arr.filter((x) => x && (x.actual && x.actual.bye || (x.pred && x.pred.bye))).length;
     const byes = byeN || (arr.length - shown.length);
@@ -1704,7 +1711,7 @@ function renderBracket(level) {
       `<small>${done}/${arr.length}${byes ? ` · 부전 ${byes}` : ''}</small>`));
     shown.forEach(({ s, i }) => {
       const m = s.actual;
-      const isActual = !!m && !m.bye;
+      const isActual = !!m && !m.bye && !!(s.left && s.right);
       const card = el('div', `match ${isActual ? 'done' : ''}`);
       const nameOf = (idx, fallback) => idx ? (pName(idx) || fallback || idx) : null;
       const teamOf = (idx, side) => idx ? (pTeam(idx) || (m && m[side] && m[side].team) || '') : '';
@@ -1725,7 +1732,8 @@ function renderBracket(level) {
       };
 
       let predBadge = '';
-      if (s.pred && s.pred.bye) predBadge = '<span class="pred">부전 진출</span>';
+      if (s.pred && s.pred.bye && s.pred.none) predBadge = '<span class="pred">부전·불참</span>';
+      else if (s.pred && s.pred.bye) predBadge = '<span class="pred">부전 진출</span>';
       else if (isActual && m.winner) predBadge = '<span class="pred act">전산망 확정</span>';
       else if (s.pred && s.pred.p != null) {
         const pw = Math.round(Math.max(s.pred.p, 1 - s.pred.p) * 100);
@@ -2561,7 +2569,8 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
     const ln = String(g.LPlayerNum || '').trim();
     const rn = String(g.RPlayerNum || '').trim();
     [['L', ln], ['R', rn]].forEach(([side, num]) => {
-      if (!num) return;
+      // 101 미만은 슬롯 번호가 아니라 자리표시자(#0 불참자)다 — 선수 목록에 넣지 않는다
+      if (!/^\d+$/.test(num) || Number(num) < 101) return;
       const old = players[num] || {};
       players[num] = {
         num: parseInt(num, 10),
@@ -2570,7 +2579,11 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
         team: old.team || '',
       };
     });
-    const nums = [ln, rn].filter((x) => /^\d+$/.test(x)).map(Number).sort((a, b) => a - b);
+    // v18 — 슬롯 번호는 101부터 시작한다. 0(#0 불참자 자리표시자)·101 미만을 그대로 빼면
+    // s = 0-101 = -101 이 되면서 라운드 역산이 끝까지 밀려 결승 자리에 꽂히던 버그.
+    const nums = [ln, rn].filter((x) => /^\d+$/.test(x) && Number(x) >= 101)
+      .map(Number).sort((a, b) => a - b);
+    const rndOf = parseInt(g.Round, 10);          // 서버가 주는 회전(1부터). 부전 경기는 대개 비어 있다
     let rnd = 1;
     let mindex = 0;
     if (nums.length === 2) {
@@ -2581,12 +2594,21 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
         if (Math.floor(s / Math.pow(2, r)) === Math.floor(t / Math.pow(2, r))) { rnd = r; break; }
       }
       mindex = Math.floor(s / Math.pow(2, rnd));
+    } else if (nums.length === 1) {
+      // 한쪽만 실제 선수(#0 불참자 vs #143 최윤) — 남은 시드와 서버 회전으로 제자리를 찾는다
+      rnd = (rndOf >= 1 && rndOf <= rounds) ? rndOf : 1;
+      mindex = Math.floor((nums[0] - 101) / Math.pow(2, rnd));
     }
+    mindex = Math.min(Math.max(0, mindex), Math.max(0, (size >> rnd) - 1));
     const lres = g.LPlayerResultNm || '';
     const rres = g.RPlayerResultNm || '';
-    const winner = lres ? 'L' : (rres ? 'R' : null);
+    // 승은 '승(한판)·승(부전)…'으로만 온다. '패(부전)'·'불참'은 이긴 쪽이 아니다
+    const winner = /^승/.test(lres) ? 'L' : (/^승/.test(rres) ? 'R' : null);
+    // 부전·불참·자리표시자가 낀 경기는 실경기가 아니다 (제주컵 529 -73kg R02 G18 등)
+    const phNum = (x) => /^\d+$/.test(x) && Number(x) < 101;
+    const byeRow = !!(phNum(ln) || phNum(rn) || /부전|불참/.test(lres) || /부전|불참/.test(rres));
     const side = (s2, num) => ({
-      num: /^\d+$/.test(num) ? parseInt(num, 10) : null,
+      num: (/^\d+$/.test(num) && Number(num) >= 101) ? parseInt(num, 10) : null,
       idx: g[s2 + 'PlayerIDX'] || (players[num] || {}).idx || '',
       name: g[s2 + 'PlayerName'] || (players[num] || {}).name || '',
       team: (players[num] || {}).team || '',
@@ -2603,6 +2625,7 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
       winner,
       method: sdMethod(lres || rres),
       roundName: roundOfSize(size, rnd),
+      bye: byeRow ? true : null,
     });
   });
 
@@ -2649,7 +2672,11 @@ function buildLiveLevel(div, lv, games, playerCount, draw) {
 
   // 메달: 결승 승자 금, 패자 은, 준결승 패자 동2 — 자리표시자(불참자)가 낀 결승은 확정하지 않는다
   const medals = {};
-  const final = matches.find((m) => m.round === rounds) || null;
+  // 결승 자리에 자리표시자·부전 기록이 먼저 있을 수 있다 — 실제로 치른 결승을 우선한다
+  const finals = matches.filter((m) => m.round === rounds);
+  const final = finals.find(isRealMatch)
+    || finals.find((x) => !x.bye && !matchHasPlaceholder(x))
+    || null;
   const unfinished = matches.some((m) => !m.bye && !m.winner);
   const finalReal = isRealMatch(final);
   if (final && final.winner && !final.bye && !unfinished && !matchHasPlaceholder(final)) {
