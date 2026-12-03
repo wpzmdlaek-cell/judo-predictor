@@ -723,6 +723,21 @@ select, input { font: inherit; color: inherit; }
   background: rgba(56, 189, 248, .1); border: 1px solid rgba(56, 189, 248, .35);
   border-radius: 999px; padding: 2px 7px;
 }
+/* v17 — 대진표 자동 전산망 동기화 상태(확인 중 · 방금 동기화 · 실패) */
+.level-info .live-badge.checking {
+  color: #fcd34d; background: rgba(251, 191, 36, .1); border-color: rgba(251, 191, 36, .38);
+  animation: livePulse 1.2s ease-in-out infinite;
+}
+.level-info .live-badge.ok {
+  color: #6ee7b7; background: rgba(52, 211, 153, .1); border-color: rgba(52, 211, 153, .32);
+}
+.level-info .live-badge.err {
+  color: #94a3b8; font-weight: 600; background: rgba(148, 163, 184, .1); border-color: rgba(148, 163, 184, .3);
+}
+@keyframes livePulse { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .level-info .live-badge.checking { animation: none; }
+}
 
 /* ---------- 선수 DB 랭킹 Top 20 (v9) ---------- */
 .db-levels { margin-top: 7px; }

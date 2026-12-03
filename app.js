@@ -90,10 +90,7 @@ async function loadCore() {
   DATA.tIndex = {};
   tours.forEach((t) => { DATA.tIndex[t.id] = t; });
   computeNameCounts();
-  const when = (meta.updatedAt || '').replace('T', ' ').slice(0, 16);
-  const live = LIVE.lastAt ? ` · 실시간 확인 ${hhmm(LIVE.lastAt)}` : '';
-  $('#syncline').textContent =
-    `전산망 동기화 ${when} · 대회 ${meta.counts.tournaments} · 경기 ${meta.counts.matches.toLocaleString()}${live}`;
+  updateSyncline();
   renderHomeBadges();
 }
 
@@ -713,7 +710,7 @@ function showTab(name) {
   setTabUI(name);
   window.scrollTo({ top: 0, behavior: 'smooth' });
   if (name === 'home') { renderHomeBadges(); return; }
-  if (name === 'bracket') renderBracketTab();
+  if (name === 'bracket') { renderBracketTab(); scheduleLiveSync('tab'); }
   if (name === 'db') renderDb();
   // 1:1로 돌아올 때는 화면을 그대로 두지 않고 지금 기준(대회 전/오늘)으로 다시 계산한다
   if (name === 'matchup' && state.A && state.B) runMatchup();
@@ -817,6 +814,7 @@ async function applySnapshot(st, req) {
     const s = $('#bracketScroll');
     if (s) s.scrollLeft = Math.max(0, st.bx || 0);
     updateBracketEdges();
+    scheduleLiveSync('history');                    // 뒤로가기로 대진표에 돌아와도 최신 전산망을 확인한다
   }
   window.scrollTo(0, Math.max(0, st.by || 0));
 
@@ -1447,6 +1445,7 @@ function renderBracketTab() {
       state.asOfCtx = null; state.asOf = null;      // 다른 대회 → 기준 컨텍스트 해제
       fillDivisions();
       pushHistory({ bx: 0, by: Math.round(window.scrollY) });
+      scheduleLiveSync('tournament');               // 대회를 바꾸면 그 대회 최신 전산망을 바로 받아온다
     };
   }
   if (!state.gid) {
@@ -1474,6 +1473,7 @@ function fillDivisions() {
     state.divisionIdx = Number(dsel.value);
     fillLevels();
     pushHistory({ bx: 0, by: Math.round(window.scrollY) });
+    scheduleLiveSync('division');                   // 종별을 바꾸면 그 종별 최신 전산망을 받아온다
   };
   fillLevels();
 }
@@ -1506,6 +1506,7 @@ function fillLevels() {
     state.levelCode = lsel.value;
     drawBracket();
     pushHistory({ bx: 0, by: Math.round(window.scrollY) });
+    scheduleLiveSync('level');                      // 체급을 바꿀 때마다 그 체급 최신 전산망을 받아온다
   };
   drawBracket();
 }
@@ -1578,7 +1579,6 @@ async function drawBracketNow() {
   const lvMeta = dv && dv.levels.find((l) => l.code === state.levelCode);
   const liveKey = dv ? `${state.gid}/${dv.code}/${state.levelCode}` : '';
   const liveLevel = liveKey ? DATA.liveLevels[liveKey] : null;
-  const liveAt = liveKey ? DATA.liveAt[liveKey] : 0;
   const dayTxt = lvMeta && lvMeta.day ? lvMeta.day.slice(5).replace('-', '.') : '';
   $('#levelInfo').innerHTML = (lvMeta
     ? `<span>참가 <b>${lvMeta.players}</b>명</span>` +
@@ -1586,7 +1586,7 @@ async function drawBracketNow() {
       (dayTxt ? `<span>경기일 <b>${dayTxt}</b></span>` : '') +
       `<span id="levelStatus">${levelStatusHTML(lvMeta, liveLevel)}</span>`
     : '') +
-    (liveAt ? `<span class="live-badge">● 실시간 ${hhmm(liveAt)} 전산망 확인</span>` : '');
+    liveBadgeHTML();
 
   if ((!lvMeta || (lvMeta.matches === 0 && !lvMeta.draw)) && !liveLevel) {
     body.classList.add('hidden'); empty.classList.remove('hidden');
@@ -2500,6 +2500,24 @@ function hhmm(ms) {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
+function hhmmss(ms) {
+  const d = new Date(ms);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, '0')).join(':');
+}
+
+/* v17 — 대진표에 들어오거나 체급·종별·대회를 바꿀 때마다 최신 전산망을 자동으로 받아온다.
+   · 화면은 로컬 데이터로 먼저 그린 뒤, 응답이 오면 drawBracket()으로 부드럽게 갱신한다(스피너 없음)
+   · 체급 키별 6초 쓰로틀: 짧은 연속 탭 전환만 막고, 다른 체급은 항상 새로 받는다
+   · seq 토큰: 체급을 빠르게 바꿔도 늦게 도착한 이전 체급 응답이 새 화면을 덮지 않는다 */
+const LIVE_SYNC = {
+  seq: 0,
+  throttleMs: 6000,
+  checkingKey: '',
+  attemptByKey: Object.create(null),   // key -> 마지막 요청 시각(ms)
+  doneByKey: Object.create(null),      // key -> 마지막 성공 시각(ms)
+  errByKey: Object.create(null),       // key -> 실패 사유
+};
 
 /** 전산망 JSON API POST — 8초 타임아웃, 실패는 예외로 */
 async function sdPost(path, body, timeoutMs) {
@@ -2705,15 +2723,66 @@ async function fetchLiveLevel(gid, div, levelCode) {
   return level;
 }
 
-/** 현재 보고 있는 대회·종별·체급을 실시간으로 다시 받아 대진표에 반영한다 */
-async function liveRefreshLevel(gid) {
+function liveKeyOf(gid, divCode, levelCode) {
+  return (gid && divCode && levelCode) ? `${gid}/${divCode}/${levelCode}` : '';
+}
+/** 지금 대진표에 떠 있는 체급의 키('대회/종별/체급') */
+function currentLiveKey() {
+  const t = DATA.tIndex[state.gid];
+  const dv = t && t.divisions[state.divisionIdx];
+  return dv ? liveKeyOf(state.gid, dv.code, state.levelCode) : '';
+}
+
+/** 전산망 동기화 상태 배지 — 확인 중 / 방금 동기화(HH:MM:SS) / 실패는 저장 데이터 */
+function liveBadgeInfo() {
+  const key = currentLiveKey();
+  if (!key) return null;
+  if (LIVE_SYNC.checkingKey === key) {
+    return { cls: 'checking', txt: '⟳ 전산망 확인 중…',
+      title: '스포츠다이어리 전산망에서 최신 경기 결과·메달을 받아오는 중입니다' };
+  }
+  const done = LIVE_SYNC.doneByKey[key];
+  if (done) {
+    const fresh = Date.now() - done < 3 * 60 * 1000;
+    return { cls: 'ok', txt: `● ${fresh ? '방금 ' : ''}전산망 동기화 (${hhmmss(done)})`,
+      title: `마지막 전산망 동기화 ${hhmmss(done)}` };
+  }
+  const err = LIVE_SYNC.errByKey[key];
+  if (err) return { cls: 'err', txt: '전산망 확인 실패 · 저장 데이터', title: err };
+  return null;
+}
+function liveBadgeHTML() {
+  const b = liveBadgeInfo();
+  return b ? `<span id="liveSyncBadge" class="live-badge ${b.cls}" title="${esc(b.title)}">${b.txt}</span>` : '';
+}
+function renderLiveSyncBadge() {
+  const box = $('#levelInfo');
+  if (!box) return;
+  const b = liveBadgeInfo();
+  const node = $('#liveSyncBadge');
+  if (!b) { if (node) node.remove(); return; }
+  if (!node) {
+    const span = document.createElement('span');
+    span.id = 'liveSyncBadge';
+    box.appendChild(span);
+    span.className = `live-badge ${b.cls}`;
+    span.title = b.title;
+    span.textContent = b.txt;
+    return;
+  }
+  node.className = `live-badge ${b.cls}`;
+  node.title = b.title;
+  node.textContent = b.txt;
+}
+
+/** 대회·종별·체급 하나를 전산망에서 받아 DATA에 반영한다(화면은 건드리지 않는다) */
+async function syncLevelNow(gid, divIdx, levelCode) {
   const t = DATA.tIndex[gid];
   if (!t) throw new Error('대회 없음');
-  const dv = t.divisions[state.divisionIdx];
+  const dv = t.divisions[divIdx];
   if (!dv) throw new Error('종별 없음');
-  const levelCode = state.levelCode;
   if (!levelCode) throw new Error('체급 없음');
-  const prevKey = `${gid}/${dv.code}/${levelCode}`;
+  const key = liveKeyOf(gid, dv.code, levelCode);
   const level = await fetchLiveLevel(gid, dv, levelCode);
   // 선수 DB에 없는 신규 선수는 이름·소속만 등록해 둔다(상세는 없음 → 예측은 기본값으로 안전 처리)
   let added = 0;
@@ -2728,8 +2797,8 @@ async function liveRefreshLevel(gid) {
   });
   if (added) computeNameCounts();
 
-  DATA.liveLevels[prevKey] = level;
-  DATA.liveAt[prevKey] = Date.now();
+  DATA.liveLevels[key] = level;
+  DATA.liveAt[key] = Date.now();
   // 대회 색인(체급 정보 줄·대진표 분기)도 실시간 값으로 맞춘다
   const lvMeta = dv.levels.find((l) => l.code === levelCode);
   const gameN = level.matches.filter((m) => m.gameNum).length;
@@ -2741,7 +2810,9 @@ async function liveRefreshLevel(gid) {
     lvMeta.day = level.drawDay || lvMeta.day;
     lvMeta.completed = !!level.completed;
     lvMeta.live = 1;
-    // 체급 드롭다운 라벨(참가·경기 수)도 실시간 값으로 바꾼다
+  }
+  // 지금 그 종별을 보고 있을 때만 체급 드롭다운 라벨(참가·경기 수)도 바꾼다
+  if (state.gid === gid && state.divisionIdx === divIdx) {
     const opt = Array.from(document.querySelectorAll('#selLevel option')).find((o) => o.value === levelCode);
     if (opt) {
       const tail = gameN ? `·${gameN}경기` : (level.draw ? '·대진 편성' : '');
@@ -2751,14 +2822,69 @@ async function liveRefreshLevel(gid) {
   LIVE.lastAt = Date.now();
   LIVE.ok = true;
   LIVE.err = '';
-  if (DATA.meta) {
-    const when = (DATA.meta.updatedAt || '').replace('T', ' ').slice(0, 16);
-    $('#syncline').textContent =
-      `전산망 동기화 ${when} · 대회 ${DATA.meta.counts.tournaments} · 경기 ${DATA.meta.counts.matches.toLocaleString()}` +
-      ` · 실시간 확인 ${hhmm(LIVE.lastAt)}`;
-  }
-  return { level: level, games: gameN, players: level.players.length, newPlayers: added,
+  updateSyncline();
+  return { key: key, level: level, games: gameN, players: level.players.length, newPlayers: added,
     completed: !!level.completed };
+}
+
+/** 지금 보고 있는 대회·종별·체급을 실시간으로 다시 받아 반영한다(수동 ⟳) */
+async function liveRefreshLevel(gid) {
+  const t = DATA.tIndex[gid];
+  const dv = t && t.divisions[state.divisionIdx];
+  if (!dv) throw new Error('종별 없음');
+  if (!state.levelCode) throw new Error('체급 없음');
+  return syncLevelNow(gid, state.divisionIdx, state.levelCode);
+}
+
+function updateSyncline() {
+  if (!DATA.meta) return;
+  const when = (DATA.meta.updatedAt || '').replace('T', ' ').slice(0, 16);
+  $('#syncline').textContent =
+    `전산망 동기화 ${when} · 대회 ${DATA.meta.counts.tournaments} · 경기 ${DATA.meta.counts.matches.toLocaleString()}` +
+    (LIVE.lastAt ? ` · 실시간 확인 ${hhmm(LIVE.lastAt)}` : '');
+}
+
+/** 대진표 진입·체급 변경 시 자동 동기화 예약 — 먼저 로컬 데이터를 그린 뒤 백그라운드로 받아온다 */
+function scheduleLiveSync(reason) {
+  if (state.tab !== 'bracket') return;
+  const key = currentLiveKey();
+  if (!key) return;
+  const now = Date.now();
+  if (now - (LIVE_SYNC.attemptByKey[key] || 0) < LIVE_SYNC.throttleMs) {
+    renderLiveSyncBadge();          // 6초 안의 같은 체급 재진입은 API를 또 부르지 않는다
+    return;
+  }
+  const seq = ++LIVE_SYNC.seq;
+  const job = { gid: state.gid, divIdx: state.divisionIdx, levelCode: state.levelCode, key: key, reason: reason || '' };
+  LIVE_SYNC.attemptByKey[key] = now;
+  LIVE_SYNC.checkingKey = key;
+  delete LIVE_SYNC.errByKey[key];
+  renderLiveSyncBadge();
+  // 로컬 렌더(정적 JSON·상세)가 끝난 다음에 백그라운드 호출 — 화면을 막지 않는다
+  bracketDrawPromise.then(() => runLiveSync(job, seq)).catch(() => {});
+}
+
+async function runLiveSync(job, seq) {
+  if (seq !== LIVE_SYNC.seq || LIVE_SYNC.checkingKey !== job.key) return;   // 더 새로운 선택이 있으면 양보
+  if (state.tab !== 'bracket' || currentLiveKey() !== job.key) return;      // 화면이 이미 다른 체급이면 버린다
+  try {
+    await syncLevelNow(job.gid, job.divIdx, job.levelCode);
+    LIVE_SYNC.doneByKey[job.key] = Date.now();
+    delete LIVE_SYNC.errByKey[job.key];
+    if (seq !== LIVE_SYNC.seq) return;               // 응답이 늦게 와도 최신 선택만 반영한다
+    LIVE_SYNC.checkingKey = '';
+    if (state.tab === 'bracket' && currentLiveKey() === job.key) {
+      renderLiveSyncBadge();
+      await drawBracket();                            // 최신 경기 결과·확정/예상 메달로 부드럽게 교체
+    }
+    if (seq === LIVE_SYNC.seq) renderLiveSyncBadge();
+  } catch (e) {
+    if (seq !== LIVE_SYNC.seq) return;
+    delete LIVE_SYNC.doneByKey[job.key];
+    LIVE_SYNC.errByKey[job.key] = (e && (e.message || String(e))) || '전산망 조회 실패';
+    LIVE_SYNC.checkingKey = '';
+    renderLiveSyncBadge();
+  }
 }
 
 /* ---------------------------------------------------------------- wiring */
@@ -2793,13 +2919,25 @@ async function refreshEverything() {
     DATA.brackets = {};
     renderQuickRow();
     if (state.tab === 'bracket' && state.gid && state.levelCode) {
+      const key = currentLiveKey();
+      LIVE_SYNC.seq += 1;                    // 진행 중인 자동 동기화는 버린다(강제 갱신이 우선)
+      LIVE_SYNC.checkingKey = key;
+      LIVE_SYNC.attemptByKey[key] = Date.now();
+      delete LIVE_SYNC.errByKey[key];
+      renderLiveSyncBadge();
       try {
         live = await liveRefreshLevel(state.gid);
+        LIVE_SYNC.doneByKey[key] = Date.now();
+        delete LIVE_SYNC.errByKey[key];
       } catch (e) {
         liveErr = (e && (e.message || String(e))) || '실시간 조회 실패';
         LIVE.ok = false;
         LIVE.err = liveErr;
+        delete LIVE_SYNC.doneByKey[key];
+        LIVE_SYNC.errByKey[key] = liveErr;
       }
+      LIVE_SYNC.checkingKey = '';
+      renderLiveSyncBadge();
     }
     if (state.gid) await drawBracket();
     if (state.tab === 'db') renderDbList();
@@ -2828,6 +2966,8 @@ function bind() {
     b.onclick = () => {
       // 하단 탭에서 1:1 매치업을 직접 열면 '오늘 전체 기준'이 기본값이다
       if (b.dataset.tab === 'matchup' && state.tab !== 'matchup') { state.asOf = null; state.asOfCtx = null; }
+      // 이미 대진표를 보고 있어도 탭을 다시 누르면 최신 전산망을 확인한다(6초 쓰로틀)
+      if (b.dataset.tab === 'bracket' && state.tab === 'bracket') scheduleLiveSync('tab-again');
       setTab(b.dataset.tab);
     };
   });
