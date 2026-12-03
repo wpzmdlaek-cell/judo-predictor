@@ -248,6 +248,22 @@ const PRIOR_RATE = 0.25;   // 전산망 기록 0건(미출전·신예) 기본 �
 const RATE_PRIOR_W = 2;    // 베이즈 보정: (w+2)/(w+l+6)
 const RATE_PRIOR_G = 6;
 
+/* ---------------------------------------------------------------- v20 모델 파라미터
+   2026-12-03 백테스트(scripts/backtest_model.py: 끝난 전국대회 체급들의 실제 승자·메달과 대조)로 고른 값.
+   앱은 이 객체만 읽으므로, 계산 규칙을 바꿀 때는 여기 값만 손보면 된다. */
+const MODEL = {
+  recency: [1.0, 0.5, 0.2],   // 입상 최근성 — 최근 1년 / 1~2년 / 2년 이상
+  lowerDivFactor: 0.3,        // 하위 종별(초등부→중학부 등) 입상 가중치 — 종별이 바뀌면 과거 성적은 약하게
+  formW: 0.26,                // 항목 가중치(재정규화 전)
+  recordW: 0.10,
+  recentW: 0.12,
+  h2hW: 0.14,
+  finishW: 0.24,
+  techW: 0.16,
+  formNorm: 5,                // 입상 점수 포화 상수 1-exp(-pts/formNorm)
+  k: 8,                       // 로지스틱 기울기 — 2025·2026 경기 3.3만 건에서 확률 보정(NLL)이 가장 좋은 값
+};
+
 function hasRecord(p) {
   return !!(p && p.w != null && (p.w + p.l) > 0);
 }
@@ -354,23 +370,45 @@ function eliteTournamentOf(item) {
   return pastTournament(item);
 }
 
-/** 최근성 가중치 — 최근 1년 1.0, 작년(1~2년) 0.65, 2년 이상 0.35 (v14)
-    과거 전국대회 입상도 누락되지 않게 하되 최신 성적의 변별력은 유지한다. */
+/** 최근성 가중치 — 최근 1년 / 작년(1~2년) / 2년 이상 (v20: MODEL.recency)
+    과거 전국대회 입상도 누락되지 않게 하되 최신 성적의 변별력을 키운다. */
 function recency(dateStr, now = Date.now()) {
-  if (!dateStr) return 0.35;
+  if (!dateStr) return MODEL.recency[2];
   const t = Date.parse(dateStr + 'T00:00:00+09:00');
-  if (isNaN(t)) return 0.35;
+  if (isNaN(t)) return MODEL.recency[2];
   const days = (now - t) / 86400000;
-  if (days <= 365) return 1;
-  if (days <= 730) return 0.65;
-  return 0.35;
+  if (days <= 365) return MODEL.recency[0];
+  if (days <= 730) return MODEL.recency[1];
+  return MODEL.recency[2];
+}
+
+/** 종별 서열 — 초등 1, 중학 2, 고등 3, 대학·일반 4. 모르는 이름은 0. */
+function divisionRank(name) {
+  const s = String(name || '');
+  if (/초등/.test(s)) return 1;
+  if (/중학/.test(s)) return 2;
+  if (/고등/.test(s)) return 3;
+  if (/대학|일반/.test(s)) return 4;
+  return 0;
+}
+/** 입상이 지금보다 하위 종별에서 난 것인가 — 초등부 금메달을 중학부 예측에 그대로 쓰지 않는다.
+    (김지후 45141: 2025 초등부 금4·동1 → 2026 제주컵 중학부 -55kg 예상 1위로 과대평가된 사례) */
+function lowerDivision(medalDiv, nowDiv) {
+  const m = divisionRank(medalDiv), n = divisionRank(nowDiv);
+  return m > 0 && n > 0 && m < n;
 }
 
 /** 최근 입상 점수 — 전국 엘리트 대회 입상만 반영, 없으면 0 (없는 기록을 0.35점으로 대체하지 않는다)
     asOf(대회 전 기준)가 있으면 그 대회 시작일을 '지금'으로 놓고 최근성을 계산한다. */
 function formScore(detail, asOf) {
-  let pts = 0, n = 0, gold = 0, silver = 0, bronze = 0, dropped = 0;
+  let pts = 0, n = 0, gold = 0, silver = 0, bronze = 0, dropped = 0, demoted = 0;
   const now = asOf && asOf.sdate ? Date.parse(asOf.sdate + 'T00:00:00+09:00') : Date.now();
+  const nowDiv = (detail && DATA.players[detail.i] && DATA.players[detail.i].div) || (detail && detail.div) || '';
+  const divW = (m) => {
+    if (!lowerDivision(m.d, nowDiv)) return 1;
+    demoted += 1;
+    return MODEL.lowerDivFactor;
+  };
   for (const m of ((detail && detail.med) || [])) {
     const w = MEDAL_W[m.r];
     if (!w) continue;
@@ -378,7 +416,7 @@ function formScore(detail, asOf) {
     if (!t) { dropped += 1; continue; }   // 생활체육·시도 대회·미수집 대회는 점수 미반영
     const date = t.lastGameDay || (m.y ? `${m.y}-07-01` : '');
     if (!beforeAsOf(m.g || t.id, medalDate(m) || date, asOf)) continue;   // as-of 이후 입상은 제외
-    pts += w * recency(date, now);
+    pts += w * recency(date, now) * divW(m);
     n += 1;
     if (w === 3) gold += 1; else if (w === 2) silver += 1; else bronze += 1;
   }
@@ -388,9 +426,9 @@ function formScore(detail, asOf) {
     const t = eliteTournamentOf(a);
     if (!t) continue;
     if (!beforeAsOf(a.g || t.id, medalDate(a) || t.lastGameDay || '', asOf)) continue;
-    pts += 0.15 * recency(t.lastGameDay || (a.y ? `${a.y}-07-01` : ''), now);
+    pts += 0.15 * recency(t.lastGameDay || (a.y ? `${a.y}-07-01` : ''), now) * divW(a);
   }
-  return { norm: pts > 0 ? 1 - Math.exp(-pts / 4) : 0, pts, medals: n, gold, silver, bronze, dropped };
+  return { norm: pts > 0 ? 1 - Math.exp(-pts / MODEL.formNorm) : 0, pts, medals: n, gold, silver, bronze, dropped, demoted };
 }
 
 /* ---------------------------------------------------------------- 좌/우 기술 성향 (v14)
@@ -562,8 +600,27 @@ function asOfView(idx, asOf, detail) {
   };
 }
 
-function shidoRate(p) {
-  const l = (p && p.wm && p.wm.l) || null;
+/* ---------------------------------------------------------------- 최근 1년 전적 (v20)
+   통산 전적은 초등부·옛 체급 시절까지 포함해 오래된 기록이 최근 폼을 가린다.
+   tours([[gid, 승, 패, 입상코드], …])에서 as-of 기준 1년 이내 대회만 골라
+   베이즈 보정 승률을 낸다. 최근 1년 경기가 없으면 null(비교 항목에서 제외). */
+function recentRecord(detail, asOf, days) {
+  const now = asOf && asOf.sdate ? Date.parse(asOf.sdate + 'T00:00:00+09:00') : Date.now();
+  const win = (days || 365) * 86400000;
+  let w = 0, l = 0, n = 0;
+  for (const r of ((detail && detail.tours) || [])) {
+    const gid = r[0];
+    const start = tourStart(gid);
+    if (!beforeAsOf(gid, start, asOf)) continue;
+    const t = Date.parse(start);
+    if (isNaN(t) || now - t > win) continue;
+    w += r[1] || 0; l += r[2] || 0; n += 1;
+  }
+  if (!n) return null;
+  return { w: w, l: l, n: n, rate: (w + RATE_PRIOR_W) / (w + l + RATE_PRIOR_G) };
+}
+
+function shidoRate(p) {  const l = (p && p.wm && p.wm.l) || null;
   if (!l) return 0;
   const tot = Object.values(l).reduce((a, b) => a + b, 0) || 1;
   return (l['지도'] || 0) / tot; // 지도패 비중(위험도)
@@ -601,30 +658,40 @@ function predict(aIdx, bIdx, aDetail, bDetail, asOf) {
   // 1) 최근 입상 점수 — 양쪽 모두 입상 0건일 때만 비교 제외
   const af = formScore(aD, asOf), bf = formScore(bD, asOf);
   comp.push({
-    key: 'form', label: '최근 입상 점수', w: 0.28,
+    key: 'form', label: '최근 입상 점수', w: MODEL.formW,
     a: af.norm, b: bf.norm,
     muted: !(aKnown && bKnown) || !(af.medals || bf.medals),
     note: `금3·은2·동1점 × 최근성(전국 엘리트) · A ${af.medals}건${af.medals ? `(${fmtMedals(af)})` : ''} / ` +
       `B ${bf.medals}건${bf.medals ? `(${fmtMedals(bf)})` : ''}` +
       (af.dropped + bf.dropped ? ` · 생활체육·시도 ${af.dropped + bf.dropped}건은 미반영` : '') +
+      (af.demoted + bf.demoted ? ` · 하위 종별 ${af.demoted + bf.demoted}건은 약하게` : '') +
       (asOf ? ' · 대회 전까지의 입상만' : ''),
   });
   // 2) 통산 전적 — 무기록은 기본 25%에서 출발
   comp.push({
-    key: 'record', label: '통산 전적(보정 승률)', w: 0.15,
+    key: 'record', label: '통산 전적(보정 승률)', w: MODEL.recordW,
     a: smoothedRate(a), b: smoothedRate(b),
     note: `${recText(a)} / ${recText(b)}` +
       `${!hasRecord(a) || !hasRecord(b) ? ' · 무기록은 기본 25%' : ''}` +
       (asOf ? ` · 대회 전 수집 기록(${av.tours || 0}개 대회)` : ''),
   });
-  // 3) 맞대결 — 경기 수가 적으면 가중치를 낮춘다(1경기 20%는 과하다)
+  // 3) 최근 1년 전적 — 통산 전적과 달리 옛 종별·수년 전 기록이 섞이지 않는 최근 폼
+  const ar = recentRecord(aD, asOf), br = recentRecord(bD, asOf);
+  comp.push({
+    key: 'recent', label: '최근 1년 전적', w: MODEL.recentW,
+    a: ar ? ar.rate : PRIOR_RATE, b: br ? br.rate : PRIOR_RATE,
+    muted: !(ar || br),
+    note: (ar ? `A ${ar.w}승${ar.l}패(${ar.n}개 대회)` : 'A 최근 1년 경기 없음 → 기본 25%') + ' / ' +
+      (br ? `B ${br.w}승${br.l}패(${br.n}개 대회)` : 'B 최근 1년 경기 없음 → 기본 25%'),
+  });
+  // 4) 맞대결 — 경기 수가 적으면 가중치를 낮춘다(1경기 18%는 과하다)
   const h2h = (aD.h2h && aD.h2h[bIdx]) || (bD.h2h && bD.h2h[aIdx]) || null;
   let aw = 0, bw = 0;
   if (h2h) { aw = h2h.w || 0; bw = h2h.l || 0; }
   const meets = aw + bw;
   const h2hA = meets ? (aw + 0.5) / (meets + 1) : 0.5;
   comp.push({
-    key: 'h2h', label: '맞대결 전적', w: meets ? 0.20 * clamp(0.55 + 0.15 * meets, 0, 1) : 0.20,
+    key: 'h2h', label: '맞대결 전적', w: meets ? MODEL.h2hW * clamp(0.55 + 0.15 * meets, 0, 1) : MODEL.h2hW,
     a: h2hA, b: 1 - h2hA, muted: !meets,
     note: (meets ? `${aw}승 ${bw}패 (${meets}경기)` : '맞대결 기록 없음') +
       (asOf ? ' · 이 대회 당일 경기는 제외' : ''),
@@ -634,7 +701,7 @@ function predict(aIdx, bIdx, aDetail, bDetail, asOf) {
   const am = methodProfile(a), bm = methodProfile(b);
   const amOk = am.ippon != null, bmOk = bm.ippon != null;
   comp.push({
-    key: 'finish', label: '한판 결정력(승리 방식)', w: 0.10,
+    key: 'finish', label: '한판 결정력(승리 방식)', w: MODEL.finishW,
     a: amOk ? am.ippon : 0, b: bmOk ? bm.ippon : 0,
     muted: !(amOk || bmOk),
     note: (amOk
@@ -655,7 +722,7 @@ function predict(aIdx, bIdx, aDetail, bDetail, asOf) {
   const techN = Math.min(aD.skills?.wt || 0, bD.skills?.lt || 0, bD.skills?.wt || 0, aD.skills?.lt || 0);
   const techOk = aHas && bHas && (ovA.q > 0 || ovB.q > 0);
   comp.push({
-    key: 'tech', label: '기술 상성', w: techOk ? 0.27 * clamp(techN / 12, 0.4, 1) : 0.27,
+    key: 'tech', label: '기술 상성', w: techOk ? MODEL.techW * clamp(techN / 12, 0.4, 1) : MODEL.techW,
     a: techA, b: techB, muted: !techOk,
     note: techOk
       ? `A 주특기 → B 약점 적중 ${Math.round(ovA.q * 100)} · B 주특기 → A 약점 적중 ${Math.round(ovB.q * 100)}` +
@@ -680,7 +747,7 @@ function predict(aIdx, bIdx, aDetail, bDetail, asOf) {
     c.contrib = c.wEff * c.diff;
     D += c.contrib;
   });
-  const k = 4.6;
+  const k = MODEL.k;
   const pA = clamp(logistic(k * D), 0.03, 0.97);
   return { comp, pA, pB: 1 - pA, D, wsum, h2h: { aw, bw, meets, list: h2h?.m || [] },
     ovA, ovB, aHas, bHas, asOf: asOf || null, view: { a: av, b: bv } };
