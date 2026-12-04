@@ -1,5 +1,5 @@
 {
- "updatedAt": "2026-12-04T10:12:56+09:00",
+ "updatedAt": "2026-12-04T12:26:24+09:00",
  "season": 2026,
  "source": "스포츠다이어리 유도 전산망 (judo.sportsdiary.co.kr)",
  "featured": "529",
@@ -13,7 +13,7 @@
   "head2headPairs": 39255
  },
  "stats": {
-  "req": 1810,
+  "req": 404,
   "err": 0,
   "cached": 0
  }
