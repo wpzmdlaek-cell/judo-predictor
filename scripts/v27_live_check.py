@@ -3,7 +3,7 @@
 
  1) 라이브 버전 v27 · sw.js 캐시 judo-predictor-v27
  2) 제주컵(529) 남중 -55kg 대진표 — `▶ 시합 영상` 배지가 실제 영상 경기에만, href는 `watch?v=…&t=<초>s`
- 3) 유튜브 일반 검색(`results?search_query=`) 링크 0개 · 영상 없는 대회(527)는 배지 0개
+ 3) 유튜브 일반 검색(`results?search_query=`) 링크 0개 · 영상 없는 대회(446)는 배지 0개
  4) 1:1 매치업 선수 카드 `▶ 최근 시합 영상 (제주컵 · 라운드)` + 선수 상세 영상 목록
  → downloads/judo_v27_real_video.png
  5) 콘솔/페이지 에러 0 · 가로 오버플로 0px
@@ -138,10 +138,10 @@ async def main():
             await page.wait_for_timeout(400)
 
             # ---------- 영상 없는 대회 ----------
-            print('\n[4] 영상 데이터가 없는 대회(527) — 영상 버튼 0개')
+            print('\n[4] 영상 데이터가 없는 대회(446) — 영상 버튼 0개')
             await page.click('.tabbtn[data-tab="bracket"]')
             await page.wait_for_timeout(900)
-            await pick_level(page, '527', wait=2600)
+            await pick_level(page, '446', wait=2600)
             n527 = await page.evaluate("""() => ({
                 cards: document.querySelectorAll('#bracketScroll .match').length,
                 vid: document.querySelectorAll('#bracketScroll .mvid').length,
