@@ -7,7 +7,7 @@
  3) 엉뚱한 유튜브 일반 검색(`youtube.com/results?search_query=`) 링크 0개
  4) 1:1 매치업 — 실제 영상이 있는 선수만 `▶ 최근 시합 영상 (대회 · 라운드)` 버튼
  5) 선수 상세 — 최근 시합 영상 목록(최대 3건) + 시작 시점 링크
- 6) 영상 데이터가 없는 대회(527) — 대진표·1:1·상세 어디에도 영상 버튼이 뜨지 않음
+ 6) 영상 데이터가 없는 대회(446) — 대진표·1:1·상세 어디에도 영상 버튼이 뜨지 않음
  7) 콘솔/페이지 에러 0 · 가로 오버플로 0px
  → downloads/judo_v27_real_video.png
 
@@ -163,10 +163,10 @@ async def main():
             await page.wait_for_timeout(400)
 
             # ---------- 5) 영상 없는 대회(527) — 버튼이 뜨지 않는다 ----------
-            print('\n[5] 영상 데이터 없는 대회(527) — 영상 버튼 없음')
+            print('\n[5] 영상 데이터 없는 대회(446) — 영상 버튼 없음')
             await page.click('.tabbtn[data-tab="bracket"]')
             await page.wait_for_timeout(900)
-            await pick_level(page, '527', '남자중학부', '-60kg', wait=2400)
+            await pick_level(page, '446', '남자중학부', '-60kg', wait=2400)
             n527 = await page.evaluate("""() => ({
                 cards: document.querySelectorAll('#bracketScroll .match').length,
                 vid: document.querySelectorAll('#bracketScroll .match .mvid').length,
@@ -182,6 +182,27 @@ async def main():
                 return {rows, vids};
             }""")
             print('  필승 서포트(선수 미선택) 줄/영상:', sup)
+
+            # 1:1에서도 최근 시합 영상이 하나도 없는 선수는 버튼이 숨는다(엉뚱한 검색으로 보내지 않는다)
+            pair = await page.evaluate("""() => Object.keys(DATA.players)
+                .filter((k) => DATA.players[k] && DATA.players[k].n && !DATA.players[k].vv).slice(0, 2)""")
+            if len(pair) == 2:
+                await page.click('.tabbtn[data-tab="matchup"]')
+                await page.wait_for_timeout(600)
+                await page.evaluate("""([a, b]) => { state.A = a; state.B = b;
+                    refreshPickCard('A'); refreshPickCard('B'); runMatchup(); }""", pair)
+                await page.wait_for_timeout(2000)
+                nov = await page.evaluate("""() => ({
+                    a: document.querySelector('#pickAVideo').classList.contains('hidden'),
+                    b: document.querySelector('#pickBVideo').classList.contains('hidden'),
+                    search: document.querySelectorAll('a[href*="results?search_query"]').length})""")
+                print('  1:1 (영상 없음) — A 숨김', nov['a'], '| B 숨김', nov['b'], '| 검색 링크', nov['search'])
+                if not (nov['a'] and nov['b']):
+                    fails.append(f'영상 없는 선수의 1:1 버튼이 숨지 않음({nov})')
+                if nov['search']:
+                    fails.append('1:1에 유튜브 검색 링크가 남아 있음')
+                await page.click('.tabbtn[data-tab="bracket"]')
+                await page.wait_for_timeout(800)
 
             # ---------- 6) 필승 서포트 — 제주컵 -55kg 내 선수 ----------
             print('\n[6] 필승 서포트 — 제주컵 -55kg 내 선수(박준현) 상대 영상')
