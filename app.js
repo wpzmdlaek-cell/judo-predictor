@@ -2025,11 +2025,28 @@ function buildTree(level, opts) {
   return slots;
 }
 
+/** 저장된 대진 JSON의 경기 영상 맵 — 실시간 동기화로 다시 만든 level을 그릴 때 쓴다 */
+function savedVidMap(level) {
+  const gid = state.gid; const t = DATA.tIndex[gid];
+  const dv = t && t.divisions ? t.divisions[state.divisionIdx] : null;
+  const br = DATA.brackets[`${gid}/${dv ? dv.code : ''}`] || DATA.brackets[String(gid)];
+  const div = br ? (br.divisions ? br.divisions.find((d) => d.code === (dv && dv.code))
+    : (br.division && br.division.code === (dv && dv.code) ? br.division : null)) : null;
+  const lv = div && div.levels && level
+    ? div.levels.find((l) => l.levelCode === level.levelCode) : null;
+  const map = {};
+  ((lv && lv.matches) || []).forEach((m) => { if (m && m.vid && m.gameNum) map[m.gameNum] = m.vid; });
+  ((level && level.matches) || []).forEach((m) => { if (m && m.vid && m.gameNum) map[m.gameNum] = m.vid; });
+  return map;
+}
+
 function renderBracket(level) {
   const asOf = asOfFor(state.gid);
   const slots = buildTree(level, { asOf: asOf });
   const wrap = $('#bracket');
   wrap.innerHTML = '';
+  // v27 — 실시간 동기화로 다시 만든 level에는 vid가 없을 수 있다. 저장 JSON의 경기 영상을 gameNum으로 합쳐 둔다
+  const savedVids = savedVidMap(level);
   const R = level.rounds;
   BRACKET_COLS = [];
   for (let r = 1; r <= R; r++) {
@@ -2080,7 +2097,8 @@ function renderBracket(level) {
       // 양쪽 선수가 다 있는 경기만 1:1 분석으로 열린다 — 그 카드에만 유도 표시를 붙인다
       const canOpen = !!(s.left && s.right);
       // v27 — 실제 시합 영상이 확인된 경기만 '▶ 시합 영상'(정확한 시작 시점) 배지
-      const mvid = (m && m.vid) ? ytVideoURL(m.vid) : '';
+      const vidStr = (m && m.vid) || (m && savedVids[m.gameNum]) || '';
+      const mvid = vidStr ? ytVideoURL(vidStr) : '';
       const vidHTML = mvid
         ? `<a class="mvid" href="${mvid}" target="_blank" rel="noopener noreferrer"` +
           ` title="${esc(`${level.levelName || ''} ${m.roundName || ''} 실제 시합 영상 — 유튜브에서 이 경기부터 재생`)}">▶ 시합 영상</a>`
